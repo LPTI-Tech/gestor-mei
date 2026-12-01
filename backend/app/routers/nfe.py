@@ -11,9 +11,9 @@ from app.models.user import User
 from app.models.produto import Produto
 from app.models.estoque import MovimentacaoEstoque
 from app.models.nfe import ProdutoVinculoXML, NfeImportada, ItemNfeImportada
-from app.dependencies import get_current_user, get_current_empresa
+from app.dependencies import get_current_user, get_current_empresa, require_non_operator
 from app.services.nfe_parser import parse_nfe_xml, NfeParserError
-from app.services.storage_service import storage_service
+from app.services.storage_service import storage_service, validate_nfe_chave_acesso
 from app.schemas.nfe import (
     NfePreviewResponse,
     ItemNfePreview,
@@ -49,7 +49,7 @@ async def preview_nfe_xml(
     file: Optional[UploadFile] = File(None),
     xml_text: Optional[str] = Form(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -100,7 +100,8 @@ async def preview_nfe_xml(
     # Arquivamento fiscal durável no Cloudflare R2 (ou fallback local)
     if xml_bytes and chave_acesso_parsed:
         try:
-            storage_service.archive_nfe_xml(empresa.id, chave_acesso_parsed, xml_bytes)
+            validated_chave = validate_nfe_chave_acesso(chave_acesso_parsed)
+            storage_service.archive_nfe_xml(empresa.id, validated_chave, xml_bytes)
         except Exception:
             pass
 
@@ -234,7 +235,7 @@ async def preview_nfe_xml(
 def importar_nfe(
     req: NfeImportarRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -421,7 +422,7 @@ def importar_nfe(
 @router.get("/historico", response_model=List[NfeImportadaResponse])
 def listar_historico_nfe(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -462,7 +463,7 @@ def listar_historico_nfe(
 def obter_detalhes_nfe_importada(
     nfe_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -524,7 +525,7 @@ def obter_detalhes_nfe_importada(
 @router.get("/vinculos", response_model=List[ProdutoVinculoResponse])
 def list_vinculos_xml(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -563,7 +564,7 @@ def list_vinculos_xml(
 def create_or_update_vinculo(
     req: ProdutoVinculoCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -637,7 +638,7 @@ def create_or_update_vinculo(
 def delete_vinculo(
     vinculo_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
@@ -663,19 +664,40 @@ def delete_vinculo(
 def download_nfe_xml(
     chave_acesso: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
     Download seguro do arquivo XML original arquivado no Cloudflare R2 / storage local.
-    Exige autenticação e validação multi-tenant.
+    Exige autenticação, validação rigorosa da chave e titularidade no banco para a empresa ativa.
     """
-    clean_chave = chave_acesso.strip()
+    try:
+        clean_chave = validate_nfe_chave_acesso(chave_acesso)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chave de acesso NF-e inválida."
+        )
+
+    nota = (
+        db.query(NfeImportada)
+        .filter(
+            NfeImportada.empresa_id == empresa.id,
+            NfeImportada.chave_acesso == clean_chave
+        )
+        .first()
+    )
+    if not nota:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Documento XML não encontrado."
+        )
+
     stream_data = storage_service.get_nfe_xml_stream(empresa.id, clean_chave)
     if not stream_data:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Arquivo XML da NF-e (Chave: {clean_chave}) não localizado no armazenamento."
+            detail="Documento XML não encontrado."
         )
 
     file_stream, media_type, file_size, provider_name = stream_data

@@ -1,6 +1,8 @@
 import os
 import io
+import re
 import logging
+from pathlib import Path
 from abc import ABC, abstractmethod
 from typing import Optional, Tuple, BinaryIO, Union
 from botocore.config import Config
@@ -10,6 +12,15 @@ import boto3
 from app.config import settings
 
 logger = logging.getLogger("gestor_mei.storage")
+
+NFE_CHAVE_ACESSO_REGEX = re.compile(r"^[0-9]{44}$")
+
+
+def validate_nfe_chave_acesso(chave_acesso: str) -> str:
+    """Valida que a chave de acesso NF-e possui exatamente 44 dígitos numéricos."""
+    if not isinstance(chave_acesso, str) or not NFE_CHAVE_ACESSO_REGEX.fullmatch(chave_acesso):
+        raise ValueError("Chave de acesso NF-e inválida. Deve conter exatamente 44 dígitos numéricos.")
+    return chave_acesso
 
 MEDIA_TYPES = {
     ".pdf": "application/pdf",
@@ -59,22 +70,49 @@ class LocalStorageProvider(BaseStorageProvider):
 
     def __init__(self, base_dir: Optional[str] = None):
         if base_dir:
-            self.base_dir = base_dir
+            raw_base_dir = base_dir
         else:
             backend_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            self.base_dir = os.path.join(backend_root, "uploads")
-        os.makedirs(self.base_dir, exist_ok=True)
+            raw_base_dir = os.path.join(backend_root, "uploads")
+        os.makedirs(raw_base_dir, exist_ok=True)
+        self.base_dir = str(Path(raw_base_dir).resolve())
 
     def _normalize_path(self, relative_path: str) -> str:
-        clean = relative_path.lstrip("/\\")
-        # Remove prefixo /uploads/ se fornecido
-        if clean.startswith("uploads/") or clean.startswith("uploads\\"):
+        if not isinstance(relative_path, str) or not relative_path:
+            raise ValueError("Caminho de arquivo inválido.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in relative_path):
+            raise ValueError("Caminho de arquivo contém caracteres de controle inválidos.")
+        if "\\" in relative_path:
+            raise ValueError("Caminho inválido: barras invertidas não são permitidas.")
+
+        clean = relative_path.lstrip("/")
+        if relative_path.startswith("/") or Path(relative_path).is_absolute():
+            raise ValueError("Caminho absoluto não é permitido no armazenamento local.")
+        if ":" in clean.split("/", 1)[0]:
+            raise ValueError("Caminho absoluto não é permitido no armazenamento local.")
+
+        # Remove prefixo uploads/ se fornecido
+        if clean.startswith("uploads/"):
             clean = clean[8:]
-        return os.path.normpath(clean)
+
+        parts = clean.split("/")
+        if any(part == ".." for part in parts):
+            raise ValueError("Travessia de diretório não é permitida no armazenamento local.")
+
+        clean_parts = [part for part in parts if part and part != "."]
+        if not clean_parts:
+            raise ValueError("Caminho de arquivo inválido.")
+
+        return "/".join(clean_parts)
 
     def _get_full_path(self, relative_path: str) -> str:
         clean = self._normalize_path(relative_path)
-        return os.path.join(self.base_dir, clean)
+        base_path = Path(self.base_dir).resolve()
+        candidate = base_path.joinpath(*clean.split("/"))
+        resolved = candidate.resolve(strict=False)
+        if not resolved.is_relative_to(base_path) or resolved == base_path:
+            raise ValueError("Acesso negado: caminho resolvido fora do diretório raiz permitido.")
+        return str(resolved)
 
     def save_file(self, content: bytes, relative_path: str, content_type: Optional[str] = None) -> str:
         full_path = self._get_full_path(relative_path)
@@ -143,10 +181,31 @@ class CloudflareR2Provider(BaseStorageProvider):
         logger.info(f"[R2 STORAGE] Inicializado com sucesso para bucket '{bucket_name}' no endpoint {self.endpoint_url}")
 
     def _normalize_key(self, relative_path: str) -> str:
-        clean = relative_path.replace("\\", "/").lstrip("/")
+        if not isinstance(relative_path, str) or not relative_path:
+            raise ValueError("Chave de objeto inválida.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in relative_path):
+            raise ValueError("Chave de objeto contém caracteres de controle inválidos.")
+        if "\\" in relative_path:
+            raise ValueError("Chave inválida: barras invertidas não são permitidas.")
+        if relative_path.startswith("/"):
+            raise ValueError("Caminho absoluto não é permitido no armazenamento em nuvem.")
+
+        clean = relative_path
+        if ":" in clean.split("/", 1)[0]:
+            raise ValueError("Caminho absoluto não é permitido no armazenamento em nuvem.")
+
         if clean.startswith("uploads/"):
             clean = clean[8:]
-        return clean
+
+        parts = clean.split("/")
+        if any(part == ".." for part in parts):
+            raise ValueError("Travessia de diretório não é permitida no armazenamento em nuvem.")
+
+        clean_parts = [part for part in parts if part and part != "."]
+        if not clean_parts:
+            raise ValueError("Chave de objeto inválida.")
+
+        return "/".join(clean_parts)
 
     def save_file(self, content: bytes, relative_path: str, content_type: Optional[str] = None) -> str:
         key = self._normalize_key(relative_path)
@@ -321,7 +380,7 @@ class StorageService:
         Arquiva o documento XML original da NF-e para auditoria fiscal sem cobrança de egress.
         Salva sob: empresas/{empresa_id}/nfe/{chave_acesso}.xml
         """
-        clean_chave = chave_acesso.strip()
+        clean_chave = validate_nfe_chave_acesso(chave_acesso)
         tenant_xml_path = f"empresas/{empresa_id}/nfe/{clean_chave}.xml"
         flat_xml_path = f"nfe/{empresa_id}_{clean_chave}.xml"
 
@@ -339,11 +398,10 @@ class StorageService:
         """
         Recupera o documento XML original arquivado.
         """
-        clean_chave = chave_acesso.strip()
+        clean_chave = validate_nfe_chave_acesso(chave_acesso)
         candidate_paths = [
             f"empresas/{empresa_id}/nfe/{clean_chave}.xml",
             f"nfe/{empresa_id}_{clean_chave}.xml",
-            f"{clean_chave}.xml",
         ]
 
         if self.r2_provider:
