@@ -15,6 +15,7 @@ from app.migrate_sprint7 import run_migration as run_migration_sprint7
 from app.migrate_rbac import run_migration as run_migration_rbac
 from app.migrate_sprint8b import run_migration as run_migration_sprint8b
 from app.migrate_rbac04 import run_migration as run_migration_rbac04
+from app.migrate_nfe_reconciliation import run_migration as run_migration_nfe_reconciliation
 from app.seed import seed_database
 from app.services.storage_service import LocalStorageProvider, storage_service
 
@@ -103,6 +104,7 @@ def run_setup_database_for_tests() -> None:
     run_migration_rbac()
     run_migration_sprint8b()
     run_migration_rbac04()
+    run_migration_nfe_reconciliation()
     seed_database()
 
 

@@ -1,10 +1,33 @@
+import re
 import xml.etree.ElementTree as ET
-from typing import Dict, Any, List, Optional
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Dict, Any, List, Optional, Set
+
+_NITEM_POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 
 class NfeParserError(ValueError):
     """Exceção levantada quando o arquivo XML não é uma NF-e válida."""
     pass
+
+
+def _parse_decimal_strict(raw_value: Optional[str], field_name: str, allow_zero: bool = True) -> Decimal:
+    if raw_value is None or not str(raw_value).strip():
+        raise NfeParserError(f"Campo numérico obrigatório ausente no XML da NF-e: '{field_name}'.")
+    normalized = str(raw_value).strip().replace(",", ".")
+    try:
+        dec = Decimal(normalized)
+    except (InvalidOperation, ValueError):
+        raise NfeParserError(f"Valor numérico inválido no XML da NF-e para '{field_name}': '{raw_value}'.")
+    if not dec.is_finite():
+        raise NfeParserError(f"Valor numérico não finito no XML da NF-e para '{field_name}': '{raw_value}'.")
+    if allow_zero:
+        if dec < 0:
+            raise NfeParserError(f"Valor negativo não permitido no XML da NF-e para '{field_name}': '{raw_value}'.")
+    else:
+        if dec <= 0:
+            raise NfeParserError(f"Valor deve ser maior que zero no XML da NF-e para '{field_name}': '{raw_value}'.")
+    return dec
 
 
 def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
@@ -67,35 +90,34 @@ def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
 
     # <total> / <ICMSTot>
     total_node = inf_nfe.find(".//ICMSTot")
-    valor_total_nota = 0.0
+    valor_total_nota_dec = Decimal("0.00")
     if total_node is not None:
-        try:
-            valor_total_nota = float(total_node.findtext("vNF", "0.0").replace(",", "."))
-        except ValueError:
-            valor_total_nota = 0.0
+        vnf_text = total_node.findtext("vNF")
+        if vnf_text is not None and vnf_text.strip() != "":
+            valor_total_nota_dec = _parse_decimal_strict(vnf_text, "ICMSTot.vNF", allow_zero=True)
 
     # <det> Itens da Nota
     itens: List[Dict[str, Any]] = []
     det_list = inf_nfe.findall(".//det")
+    if not det_list:
+        raise NfeParserError("O arquivo XML da NF-e não possui itens (<det>).")
 
+    seen_n_items: Set[int] = set()
     for idx, det in enumerate(det_list, start=1):
         raw_n_item = det.attrib.get("nItem")
-        if raw_n_item is None or str(raw_n_item).strip() == "":
-            num_item = idx
-        else:
-            try:
-                num_item = int(str(raw_n_item).strip())
-            except ValueError:
-                raise NfeParserError(
-                    f"Atributo 'nItem' inválido no item #{idx} da NF-e: '{raw_n_item}'. Esperado número inteiro positivo."
-                )
-            if num_item <= 0:
-                raise NfeParserError(
-                    f"Atributo 'nItem' deve ser inteiro positivo no item #{idx} da NF-e: '{raw_n_item}'."
-                )
+        if raw_n_item is None or not _NITEM_POSITIVE_INT_RE.fullmatch(str(raw_n_item)):
+            raise NfeParserError(
+                f"Atributo 'nItem' ausente ou inválido no item #{idx} da NF-e: '{raw_n_item}'. "
+                "Esperado inteiro positivo explícito."
+            )
+        num_item = int(str(raw_n_item))
+        if num_item in seen_n_items:
+            raise NfeParserError(f"Atributo 'nItem' duplicado no XML da NF-e: '{num_item}'.")
+        seen_n_items.add(num_item)
+
         prod = det.find("prod")
         if prod is None:
-            continue
+            raise NfeParserError(f"Item nItem={num_item} da NF-e não possui tag <prod> obrigatória.")
 
         codigo = prod.findtext("cProd", "").strip()
         descricao = prod.findtext("xProd", "").strip()
@@ -106,20 +128,15 @@ def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
         cfop = prod.findtext("CFOP", "").strip()
         unidade = prod.findtext("uCom", "UN").strip().upper()
 
-        try:
-            quantidade = float(prod.findtext("qCom", "0").replace(",", "."))
-        except ValueError:
-            quantidade = 0.0
-
-        try:
-            valor_unitario = float(prod.findtext("vUnCom", "0").replace(",", "."))
-        except ValueError:
-            valor_unitario = 0.0
-
-        try:
-            valor_total = float(prod.findtext("vProd", "0").replace(",", "."))
-        except ValueError:
-            valor_total = round(quantidade * valor_unitario, 2)
+        quantidade_dec = _parse_decimal_strict(prod.findtext("qCom"), f"det[@nItem={num_item}].qCom", allow_zero=False)
+        valor_unitario_dec = _parse_decimal_strict(
+            prod.findtext("vUnCom"), f"det[@nItem={num_item}].vUnCom", allow_zero=True
+        )
+        raw_vprod = prod.findtext("vProd")
+        if raw_vprod is not None and raw_vprod.strip() != "":
+            valor_total_dec = _parse_decimal_strict(raw_vprod, f"det[@nItem={num_item}].vProd", allow_zero=True)
+        else:
+            valor_total_dec = (quantidade_dec * valor_unitario_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
         itens.append({
             "numero_item": num_item,
@@ -129,9 +146,12 @@ def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
             "ncm": ncm or None,
             "cfop": cfop or None,
             "unidade_comercial": unidade,
-            "quantidade_comercial": quantidade,
-            "valor_unitario": valor_unitario,
-            "valor_total": valor_total,
+            "quantidade_comercial": float(quantidade_dec),
+            "valor_unitario": float(valor_unitario_dec),
+            "valor_total": float(valor_total_dec),
+            "quantidade_comercial_decimal": quantidade_dec,
+            "valor_unitario_decimal": valor_unitario_dec,
+            "valor_total_decimal": valor_total_dec,
         })
 
     return {
@@ -139,7 +159,8 @@ def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
         "numero_nota": numero_nota,
         "serie": serie,
         "data_emissao": data_emissao,
-        "valor_total": valor_total_nota,
+        "valor_total": float(valor_total_nota_dec),
+        "valor_total_decimal": valor_total_nota_dec,
         "fornecedor": {
             "cnpj": cnpj_emitente,
             "nome": nome_emitente,

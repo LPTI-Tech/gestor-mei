@@ -1,7 +1,11 @@
 import os
 import io
 import re
+import time
+import hmac
+import hashlib
 import logging
+import threading
 from pathlib import Path
 from abc import ABC, abstractmethod
 from typing import Optional, Tuple, BinaryIO, Union
@@ -14,6 +18,16 @@ from app.config import settings
 logger = logging.getLogger("gestor_mei.storage")
 
 NFE_CHAVE_ACESSO_REGEX = re.compile(r"^[0-9]{44}$")
+
+
+class NfeStorageUnavailableError(RuntimeError):
+    """Armazenamento fiscal R2 indisponível ou falha de I/O em operação NF-e."""
+    pass
+
+
+class NfeDefinitiveXmlConflictError(RuntimeError):
+    """XML definitivo pré-existente no storage diverge do SHA-256 esperado."""
+    pass
 
 
 def validate_nfe_chave_acesso(chave_acesso: str) -> str:
@@ -122,6 +136,24 @@ class LocalStorageProvider(BaseStorageProvider):
         logger.info(f"[LOCAL STORAGE] Arquivo salvo em: {full_path} ({len(content)} bytes)")
         return self._normalize_path(relative_path)
 
+    def save_file_if_absent(self, content: bytes, relative_path: str, content_type: Optional[str] = None) -> str:
+        full_path = self._get_full_path(relative_path)
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        with open(full_path, "xb") as f:
+            f.write(content)
+        logger.info(f"[LOCAL STORAGE] Arquivo criado exclusivamente em: {full_path} ({len(content)} bytes)")
+        return self._normalize_path(relative_path)
+
+    def get_file_bytes(self, relative_path: str) -> Optional[bytes]:
+        stream_data = self.get_file_stream(relative_path)
+        if not stream_data:
+            return None
+        stream, _, _ = stream_data
+        try:
+            return stream.read()
+        finally:
+            stream.close()
+
     def get_file_stream(self, relative_path: str) -> Optional[Tuple[BinaryIO, str, int]]:
         full_path = self._get_full_path(relative_path)
         if not os.path.isfile(full_path):
@@ -163,10 +195,12 @@ class CloudflareR2Provider(BaseStorageProvider):
         self.bucket_name = bucket_name
         self.endpoint_url = endpoint_url or f"https://{account_id}.r2.cloudflarestorage.com"
 
-        # Configuração estrita S3v4 exigida pelo Cloudflare R2
+        # Configuração estrita S3v4 exigida pelo Cloudflare R2 com timeouts enxutos
         s3_config = Config(
             signature_version="s3v4",
-            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=5,
+            read_timeout=15,
+            retries={"max_attempts": 2, "mode": "standard"},
             s3={"addressing_style": "path"}
         )
 
@@ -220,6 +254,38 @@ class CloudflareR2Provider(BaseStorageProvider):
         logger.info(f"[R2 STORAGE] Objeto enviado com sucesso: s3://{self.bucket_name}/{key} ({len(content)} bytes)")
         return key
 
+    def save_file_if_absent(self, content: bytes, relative_path: str, content_type: Optional[str] = None) -> str:
+        key = self._normalize_key(relative_path)
+        c_type = content_type or guess_content_type(key)
+
+        self.s3_client.put_object(
+            Bucket=self.bucket_name,
+            Key=key,
+            Body=content,
+            ContentType=c_type,
+            IfNoneMatch="*",
+        )
+        logger.info(f"[R2 STORAGE] Objeto criado condicionalmente (IfNoneMatch='*'): {key} ({len(content)} bytes)")
+        return key
+
+    def get_file_bytes(self, relative_path: str) -> Optional[bytes]:
+        stream_data = self.get_file_stream(relative_path)
+        if not stream_data:
+            return None
+        stream, _, _ = stream_data
+        try:
+            return stream.read()
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
+
+    def check_bucket_health(self) -> bool:
+        try:
+            self.s3_client.head_bucket(Bucket=self.bucket_name)
+            return True
+        except Exception:
+            return False
+
     def get_file_stream(self, relative_path: str) -> Optional[Tuple[BinaryIO, str, int]]:
         key = self._normalize_key(relative_path)
         try:
@@ -268,6 +334,9 @@ class StorageService:
     def __init__(self, local_base_dir: Optional[str] = None):
         self.local_provider = LocalStorageProvider(base_dir=local_base_dir)
         self.r2_provider: Optional[CloudflareR2Provider] = None
+        self._health_lock = threading.Lock()
+        self._health_cached_at: float = 0.0
+        self._health_cached_result: Optional[Tuple[str, bool]] = None
 
         if settings.is_r2_configured:
             try:
@@ -367,8 +436,87 @@ class StorageService:
         return None
 
     # ==========================================================================
-    # ARQUIVAMENTO DE XML NF-e (Conformidade Fiscal)
+    # ARQUIVAMENTO DE XML NF-e (Conformidade Fiscal, Staging e Idempotência)
     # ==========================================================================
+
+    def _ensure_nfe_storage_available(self) -> None:
+        """Em produção, proíbe fallback silencioso para disco efêmero local na trilha NF-e."""
+        if settings.is_production is True and self.r2_provider is None:
+            logger.critical("[NFE STORAGE] R2 não configurado/disponível em ambiente de produção.")
+            raise NfeStorageUnavailableError("Armazenamento fiscal indisponível no momento.")
+
+    def _validate_staging_path(self, empresa_id: int, storage_path: str) -> str:
+        expected_prefix = f"nfe-staging/empresas/{empresa_id}/"
+        if not isinstance(storage_path, str) or not storage_path.startswith(expected_prefix):
+            raise ValueError("Caminho de staging NF-e inválido para esta empresa.")
+        return storage_path
+
+    def get_nfe_storage_health(self, cache_ttl_seconds: int = 60) -> Tuple[str, bool]:
+        """
+        Retorna (storage_status, nfe_storage_ready) sem expor segredos, bucket ou endpoint.
+        Em produção, realiza probe leve (head_bucket) com cache TTL.
+        """
+        if settings.is_production is not True:
+            return ("ok", True)
+        if self.r2_provider is None:
+            return ("degraded", False)
+
+        now = time.monotonic()
+        with self._health_lock:
+            if (
+                self._health_cached_result is not None
+                and (now - self._health_cached_at) < cache_ttl_seconds
+            ):
+                return self._health_cached_result
+
+            healthy = self.r2_provider.check_bucket_health()
+            res = ("ok", True) if healthy else ("degraded", False)
+            self._health_cached_at = now
+            self._health_cached_result = res
+            return res
+
+    def save_nfe_staging_xml(self, empresa_id: int, preview_id: str, xml_bytes: bytes) -> str:
+        """Grava XML em staging isolado por empresa/preview_id (compatível com Lifecycle R2)."""
+        self._ensure_nfe_storage_available()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", preview_id or ""):
+            raise ValueError("Identificador de preview inválido.")
+        staging_path = f"nfe-staging/empresas/{empresa_id}/{preview_id}.xml"
+
+        if self.r2_provider:
+            try:
+                return self.r2_provider.save_file(xml_bytes, staging_path, content_type="application/xml")
+            except Exception as exc:
+                logger.error(f"[NFE STORAGE] Falha ao gravar staging R2 '{staging_path}': {exc}")
+                raise NfeStorageUnavailableError("Não foi possível arquivar temporariamente o XML da NF-e.") from exc
+
+        return self.local_provider.save_file(xml_bytes, staging_path, content_type="application/xml")
+
+    def get_nfe_staging_xml_bytes(self, empresa_id: int, storage_path: str) -> Optional[bytes]:
+        """Recupera os bytes do XML de staging validando estritamente o prefixo do tenant."""
+        self._ensure_nfe_storage_available()
+        clean_path = self._validate_staging_path(empresa_id, storage_path)
+
+        if self.r2_provider:
+            try:
+                return self.r2_provider.get_file_bytes(clean_path)
+            except Exception as exc:
+                logger.error(f"[NFE STORAGE] Falha ao ler staging R2 '{clean_path}': {exc}")
+                raise NfeStorageUnavailableError("Não foi possível recuperar o XML do preview.") from exc
+
+        return self.local_provider.get_file_bytes(clean_path)
+
+    def delete_nfe_staging_xml(self, empresa_id: int, storage_path: str) -> bool:
+        """Remove objeto de staging após efetivação ou expiração (best-effort)."""
+        try:
+            clean_path = self._validate_staging_path(empresa_id, storage_path)
+        except ValueError:
+            return False
+
+        if self.r2_provider:
+            return self.r2_provider.delete_file(clean_path)
+        if settings.is_production:
+            return False
+        return self.local_provider.delete_file(clean_path)
 
     def archive_nfe_xml(
         self,
@@ -380,6 +528,7 @@ class StorageService:
         Arquiva o documento XML original da NF-e para auditoria fiscal sem cobrança de egress.
         Salva sob: empresas/{empresa_id}/nfe/{chave_acesso}.xml
         """
+        self._ensure_nfe_storage_available()
         clean_chave = validate_nfe_chave_acesso(chave_acesso)
         tenant_xml_path = f"empresas/{empresa_id}/nfe/{clean_chave}.xml"
         flat_xml_path = f"nfe/{empresa_id}_{clean_chave}.xml"
@@ -389,6 +538,99 @@ class StorageService:
             return tenant_xml_path
 
         return self.local_provider.save_file(xml_bytes, flat_xml_path, content_type="application/xml")
+
+    def archive_nfe_xml_idempotent(
+        self,
+        empresa_id: int,
+        chave_acesso: str,
+        xml_bytes: bytes,
+        expected_sha256: str,
+        max_attempts: int = 3,
+        base_backoff_seconds: float = 0.05,
+    ) -> Tuple[str, bool]:
+        """
+        Promove o XML definitivo sem sobrescrita silenciosa:
+        - R2: usa IfNoneMatch='*'.
+          * HTTP 412 (PreconditionFailed): lê objeto existente e valida SHA-256.
+          * HTTP 409 (ConditionalRequestConflict): retry com backoff sem presumir existência.
+        - Local (dev/teste): usa abertura exclusiva ('xb').
+        Retorna (caminho_persistido, created_now).
+        """
+        self._ensure_nfe_storage_available()
+        clean_chave = validate_nfe_chave_acesso(chave_acesso)
+
+        if self.r2_provider:
+            tenant_xml_path = f"empresas/{empresa_id}/nfe/{clean_chave}.xml"
+            for attempt in range(max_attempts):
+                try:
+                    self.r2_provider.save_file_if_absent(
+                        xml_bytes,
+                        tenant_xml_path,
+                        content_type="application/xml",
+                    )
+                    return tenant_xml_path, True
+                except ClientError as exc:
+                    code = str(exc.response.get("Error", {}).get("Code", ""))
+                    http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+                    if code in ("PreconditionFailed", "412") or http_status == 412:
+                        existing_bytes = self.r2_provider.get_file_bytes(tenant_xml_path)
+                        if existing_bytes is None:
+                            if attempt < max_attempts - 1:
+                                time.sleep(base_backoff_seconds * (2 ** attempt))
+                                continue
+                            raise NfeStorageUnavailableError(
+                                "Objeto definitivo indicado como existente, porém indisponível para conferência."
+                            ) from exc
+                        existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+                        if hmac.compare_digest(existing_sha, expected_sha256):
+                            return tenant_xml_path, False
+                        raise NfeDefinitiveXmlConflictError(
+                            "Conflito de integridade: já existe um XML definitivo diferente para esta chave NF-e."
+                        )
+
+                    if code in ("ConditionalRequestConflict", "409") or http_status == 409:
+                        if attempt < max_attempts - 1:
+                            time.sleep(base_backoff_seconds * (2 ** attempt))
+                            continue
+                        raise NfeStorageUnavailableError(
+                            "Conflito condicional transitório ao gravar XML definitivo no R2."
+                        ) from exc
+
+                    if attempt < max_attempts - 1:
+                        time.sleep(base_backoff_seconds * (2 ** attempt))
+                        continue
+                    logger.error(f"[NFE STORAGE] Erro R2 ao arquivar XML definitivo '{tenant_xml_path}': {exc}")
+                    raise NfeStorageUnavailableError("Falha ao gravar XML definitivo no armazenamento fiscal.") from exc
+                except NfeDefinitiveXmlConflictError:
+                    raise
+                except Exception as exc:
+                    if attempt < max_attempts - 1:
+                        time.sleep(base_backoff_seconds * (2 ** attempt))
+                        continue
+                    logger.error(f"[NFE STORAGE] Erro inesperado ao arquivar XML definitivo '{tenant_xml_path}': {exc}")
+                    raise NfeStorageUnavailableError("Falha ao gravar XML definitivo no armazenamento fiscal.") from exc
+
+            raise NfeStorageUnavailableError("Falha ao gravar XML definitivo no armazenamento fiscal.")
+
+        # Modo não-produção: disco local com criação exclusiva ('xb')
+        flat_xml_path = f"nfe/{empresa_id}_{clean_chave}.xml"
+        tenant_xml_path = f"empresas/{empresa_id}/nfe/{clean_chave}.xml"
+        try:
+            self.local_provider.save_file_if_absent(xml_bytes, flat_xml_path, content_type="application/xml")
+            return flat_xml_path, True
+        except FileExistsError:
+            existing_bytes = self.local_provider.get_file_bytes(flat_xml_path)
+            if existing_bytes is None:
+                existing_bytes = self.local_provider.get_file_bytes(tenant_xml_path)
+            if existing_bytes is None:
+                raise NfeStorageUnavailableError("Falha ao ler XML definitivo local existente.")
+            existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+            if hmac.compare_digest(existing_sha, expected_sha256):
+                return flat_xml_path, False
+            raise NfeDefinitiveXmlConflictError(
+                "Conflito de integridade: já existe um XML definitivo diferente para esta chave NF-e."
+            )
 
     def get_nfe_xml_stream(
         self,

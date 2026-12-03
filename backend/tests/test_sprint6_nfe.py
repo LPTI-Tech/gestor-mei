@@ -315,37 +315,32 @@ def test_5_importar_nfe_sucesso(auth_headers):
     finally:
         db.close()
 
+    # 0. Realiza preview do XML para obter preview_id e xml_sha256
+    res_prev = client.post(
+        "/api/nfe/preview-xml",
+        data={"xml_text": SAMPLE_NFE_XML},
+        headers=auth_headers,
+    )
+    assert res_prev.status_code == 200, res_prev.text
+    prev_data = res_prev.json()
+    assert prev_data["preview_id"] is not None
+    assert prev_data["xml_sha256"] is not None
+
     payload_import = {
-        "chave_acesso": chave_teste,
-        "numero_nota": "123",
-        "serie": "1",
-        "data_emissao": "2026-10-25T14:30:00-03:00",
-        "valor_total": 275.00,
-        "fornecedor_cnpj": "12345678000190",
-        "fornecedor_nome": "Distribuidora de Bebidas Brasil LTDA",
-        "fornecedor_uf": "SP",
+        "preview_id": prev_data["preview_id"],
+        "xml_sha256": prev_data["xml_sha256"],
         "itens": [
             {
+                "numero_item": 1,
                 "produto_id": prod1["id"],
-                "codigo_fornecedor": "CX-COCA-12",
-                "descricao_fornecedor": "COCA COLA LATA 350ML CX 12",
-                "unidade_comercial": "CX",
-                "quantidade_comercial": 5.0,
-                "fator_conversao": 12.0,  # 5 cx * 12 = 60 unidades
-                "valor_unitario": 48.00,  # Custo = 48 / 12 = 4.00
-                "valor_total": 240.00,
+                "fator_conversao": 12.0,  # 5 cx * 12 = 60 unidades, custo = 48 / 12 = 4.00
                 "atualizar_custo": True,
                 "atualizar_vinculo": True,
             },
             {
+                "numero_item": 2,
                 "produto_id": prod2["id"],
-                "codigo_fornecedor": "BISCOITO-1",
-                "descricao_fornecedor": "BISCOITO WAFER CHOCOLATE 140G",
-                "unidade_comercial": "UN",
-                "quantidade_comercial": 10.0,
-                "fator_conversao": 1.0,  # 10 * 1 = 10 unidades
-                "valor_unitario": 3.50,  # Custo = 3.50
-                "valor_total": 35.00,
+                "fator_conversao": 1.0,   # 10 * 1 = 10 unidades, custo = 3.50
                 "atualizar_custo": True,
                 "atualizar_vinculo": True,
             }
@@ -395,29 +390,61 @@ def test_6_impedir_importacao_duplicada(auth_headers):
     assert res_prod.status_code == 200
     prod_alvo = res_prod.json()[0]
 
-    chave_teste = "35261012345678000190550010000001231000001234"
+    # Preview da mesma nota já importada retorna preview_id=None e ja_importada=True
+    res_prev = client.post(
+        "/api/nfe/preview-xml",
+        data={"xml_text": SAMPLE_NFE_XML},
+        headers=auth_headers,
+    )
+    assert res_prev.status_code == 200
+    assert res_prev.json()["ja_importada"] is True
+    assert res_prev.json()["preview_id"] is None
+
+    # Tentativa de reutilizar o preview anterior ou novo payload na mesma chave é bloqueada com 409
+    import hashlib
+    import uuid
+    from datetime import datetime, timedelta
+    from app.database import SessionLocal
+    from app.models.nfe import NfePreview
+    from app.services.storage_service import storage_service
+
+    empresa_id_teste = int(auth_headers["X-Empresa-ID"])
+    xml_bytes = SAMPLE_NFE_XML.encode("utf-8")
+    sha = hashlib.sha256(xml_bytes).hexdigest()
+    preview_id_dup = str(uuid.uuid4())
+    storage_path = storage_service.save_nfe_staging_xml(empresa_id_teste, preview_id_dup, xml_bytes)
+    db = SessionLocal()
+    try:
+        user_row = db.query(NfePreview).filter(NfePreview.empresa_id == empresa_id_teste).first()
+        usuario_id = user_row.usuario_id if user_row else 1
+        db.add(
+            NfePreview(
+                id=preview_id_dup,
+                empresa_id=empresa_id_teste,
+                usuario_id=usuario_id,
+                chave_acesso="35261012345678000190550010000001231000001234",
+                xml_sha256=sha,
+                storage_path=storage_path,
+                total_itens=2,
+                status="PENDENTE",
+                expires_at=datetime.utcnow() + timedelta(hours=2),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
 
     payload_duplicado = {
-        "chave_acesso": chave_teste,
-        "numero_nota": "123",
-        "serie": "1",
-        "valor_total": 275.00,
-        "fornecedor_cnpj": "12345678000190",
-        "fornecedor_nome": "Distribuidora de Bebidas Brasil LTDA",
+        "preview_id": preview_id_dup,
+        "xml_sha256": sha,
         "itens": [
-            {
-                "produto_id": prod_alvo["id"],
-                "codigo_fornecedor": "CX-COCA-12",
-                "quantidade_comercial": 1.0,
-                "fator_conversao": 1.0,
-                "valor_unitario": 48.00,
-                "valor_total": 48.00,
-            }
-        ]
+            {"numero_item": 1, "produto_id": prod_alvo["id"], "fator_conversao": 1.0},
+            {"numero_item": 2, "produto_id": prod_alvo["id"], "fator_conversao": 1.0},
+        ],
     }
 
     res = client.post("/api/nfe/importar", json=payload_duplicado, headers=auth_headers)
-    assert res.status_code == 400
+    assert res.status_code == 409
     assert "já foi importada anteriormente" in res.json()["detail"]
 
 
