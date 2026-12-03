@@ -417,7 +417,6 @@ def test_importar_rejeita_produto_servico_sem_alterar_estoque(integrity_ctx):
     (lambda ctx: _valid_item(ctx["prod_servico_id"], codigo_fornecedor="FAIL-SERV"), 400),
 ])
 def test_rollback_completo_quando_segundo_item_falha(integrity_ctx, failing_item_factory, expected_status):
-    chave = _new_chave(2001 + expected_status + (1 if expected_status == 400 else 0))
     # Usa chave única por parametrização
     chave = f"3526129999999900019955001{uuid.uuid4().int % 10**19:019d}"[:44]
 
@@ -523,63 +522,398 @@ def test_codigo_fornecedor_repetido_na_mesma_nfe_nao_duplica_vinculo(integrity_c
         db.close()
 
 
-def test_integrity_error_controlado_retorna_409_e_nao_mascara_erro_generico(integrity_ctx):
-    chave = _new_chave(2020)
-    req = NfeImportarRequest(
+class _FakePgDiag:
+    def __init__(self, constraint_name: str | None = None):
+        self.constraint_name = constraint_name
+
+
+class _FakePgOrig(Exception):
+    def __init__(
+        self,
+        message: str,
+        pgcode: str | None = None,
+        sqlstate: str | None = None,
+        constraint_name: str | None = None,
+    ):
+        super().__init__(message)
+        self.pgcode = pgcode
+        self.sqlstate = sqlstate
+        self.diag = _FakePgDiag(constraint_name) if constraint_name is not None else None
+
+
+def _build_r4_import_req(integrity_ctx, seq: int, cprod: str = "INT-ERR-01") -> NfeImportarRequest:
+    return NfeImportarRequest(
         **_valid_import_payload(
-            chave,
-            [_valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor="INT-ERR-01")],
+            _new_chave(seq),
+            [_valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor=cprod)],
         )
     )
 
+
+def _build_r4_vinculo_req(integrity_ctx, cprod: str = "INT-ERR-VINC") -> ProdutoVinculoCreate:
+    return ProdutoVinculoCreate(
+        fornecedor_cnpj="99888777000166",
+        fornecedor_nome="Fornecedor Integridade LTDA",
+        codigo_fornecedor=cprod,
+        produto_id=integrity_ctx["prod_ativo_id"],
+        fator_conversao=1.0,
+    )
+
+
+def test_r4_conflito_uq_empresa_nfe_chave_sqlite_retorna_409(integrity_ctx):
+    req = _build_r4_import_req(integrity_ctx, 2020)
     db = SessionLocal()
     try:
-        # 1. Colisão uq_empresa_nfe_chave -> 409 sem expor outras empresas + rollback explícito
-        with patch.object(
-            db,
-            "commit",
-            side_effect=IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed: nfe_importadas.empresa_id, nfe_importadas.chave_acesso")),
-        ):
-            with pytest.raises(HTTPException) as exc_info:
-                importar_nfe(
-                    req=req,
-                    db=db,
-                    current_user=integrity_ctx["owner"],
-                    empresa=integrity_ctx["empresa"],
-                )
+        orig = Exception("UNIQUE constraint failed: nfe_importadas.empresa_id, nfe_importadas.chave_acesso")
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig)):
+                with pytest.raises(HTTPException) as exc_info:
+                    importar_nfe(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
         assert exc_info.value.status_code == 409
         assert "já foi registrada" in exc_info.value.detail
-        # Sessão não pode estar contaminada após rollback
-        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == chave).count() == 0
+        rollback_spy.assert_called_once()
+        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+    finally:
+        db.close()
 
-        # 2. Colisão uq_empresa_fornecedor_cprod -> 409
-        with patch.object(
-            db,
-            "commit",
-            side_effect=IntegrityError("INSERT", {}, Exception("duplicate key value violates unique constraint \"uq_empresa_fornecedor_cprod\"")),
-        ):
-            with pytest.raises(HTTPException) as exc_vinc:
-                importar_nfe(
-                    req=req,
-                    db=db,
-                    current_user=integrity_ctx["owner"],
-                    empresa=integrity_ctx["empresa"],
-                )
-        assert exc_vinc.value.status_code == 409
 
-        # 3. IntegrityError genérica (ex.: NOT NULL) NÃO pode ser mascarada em 409
-        with patch.object(
-            db,
-            "commit",
-            side_effect=IntegrityError("INSERT", {}, Exception("NOT NULL constraint failed: outra_tabela.campo")),
-        ):
-            with pytest.raises(IntegrityError):
-                importar_nfe(
-                    req=req,
-                    db=db,
-                    current_user=integrity_ctx["owner"],
-                    empresa=integrity_ctx["empresa"],
-                )
+def test_r4_conflito_uq_empresa_nfe_chave_postgres_retorna_409(integrity_ctx):
+    req = _build_r4_import_req(integrity_ctx, 2021)
+    db = SessionLocal()
+    try:
+        orig = _FakePgOrig(
+            'duplicate key value violates unique constraint "uq_empresa_nfe_chave"',
+            pgcode="23505",
+            constraint_name="uq_empresa_nfe_chave",
+        )
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig)):
+                with pytest.raises(HTTPException) as exc_info:
+                    importar_nfe(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
+        assert exc_info.value.status_code == 409
+        assert "já foi registrada" in exc_info.value.detail
+        rollback_spy.assert_called_once()
+        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory", [
+    pytest.param(
+        lambda: Exception(
+            "UNIQUE constraint failed: produtos_vinculo_xml.empresa_id, "
+            "produtos_vinculo_xml.fornecedor_cnpj, produtos_vinculo_xml.codigo_fornecedor"
+        ),
+        id="sqlite",
+    ),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'duplicate key value violates unique constraint "uq_empresa_fornecedor_cprod"',
+            pgcode="23505",
+            constraint_name="uq_empresa_fornecedor_cprod",
+        ),
+        id="postgres",
+    ),
+])
+def test_r4_conflito_uq_empresa_fornecedor_cprod_importar_nfe_retorna_409(integrity_ctx, orig_factory):
+    req = _build_r4_import_req(integrity_ctx, 2022)
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(HTTPException) as exc_info:
+                    importar_nfe(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
+        assert exc_info.value.status_code == 409
+        assert "vínculo" in exc_info.value.detail.lower()
+        rollback_spy.assert_called_once()
+        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory", [
+    pytest.param(
+        lambda: Exception(
+            "UNIQUE constraint failed: produtos_vinculo_xml.empresa_id, "
+            "produtos_vinculo_xml.fornecedor_cnpj, produtos_vinculo_xml.codigo_fornecedor"
+        ),
+        id="sqlite",
+    ),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'duplicate key value violates unique constraint "uq_empresa_fornecedor_cprod"',
+            pgcode="23505",
+            constraint_name="uq_empresa_fornecedor_cprod",
+        ),
+        id="postgres",
+    ),
+])
+def test_r4_conflito_uq_empresa_fornecedor_cprod_vinculo_retorna_409(integrity_ctx, orig_factory):
+    cprod = f"R4-VINC-{uuid.uuid4().hex[:6]}"
+    req = _build_r4_vinculo_req(integrity_ctx, cprod=cprod)
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(HTTPException) as exc_info:
+                    create_or_update_vinculo(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
+        assert exc_info.value.status_code == 409
+        assert "vínculo" in exc_info.value.detail.lower()
+        rollback_spy.assert_called_once()
+        assert db.query(ProdutoVinculoXML).filter(ProdutoVinculoXML.codigo_fornecedor == cprod).count() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory", [
+    pytest.param(lambda: Exception("NOT NULL constraint failed: nfe_importadas.chave_acesso"), id="sqlite"),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'null value in column "chave_acesso" of relation "nfe_importadas" violates not-null constraint',
+            pgcode="23502",
+        ),
+        id="postgres",
+    ),
+])
+def test_r4_not_null_nfe_chave_acesso_nao_mascara_409(integrity_ctx, orig_factory):
+    req = _build_r4_import_req(integrity_ctx, 2023)
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(IntegrityError):
+                    importar_nfe(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
+        rollback_spy.assert_called_once()
+        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory,use_vinculo_endpoint", [
+    pytest.param(lambda: Exception("NOT NULL constraint failed: produtos_vinculo_xml.codigo_fornecedor"), False, id="sqlite_codigo_fornecedor_importar"),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'null value in column "codigo_fornecedor" of relation "produtos_vinculo_xml" violates not-null constraint',
+            pgcode="23502",
+        ),
+        False,
+        id="pg_codigo_fornecedor_importar",
+    ),
+    pytest.param(lambda: Exception("NOT NULL constraint failed: produtos_vinculo_xml.fornecedor_cnpj"), True, id="sqlite_fornecedor_cnpj_vinculo"),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'null value in column "fornecedor_cnpj" of relation "produtos_vinculo_xml" violates not-null constraint',
+            pgcode="23502",
+        ),
+        True,
+        id="pg_fornecedor_cnpj_vinculo",
+    ),
+])
+def test_r4_not_null_vinculo_colunas_relacionadas_nao_mascara_409(integrity_ctx, orig_factory, use_vinculo_endpoint):
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(IntegrityError):
+                    if use_vinculo_endpoint:
+                        create_or_update_vinculo(
+                            req=_build_r4_vinculo_req(integrity_ctx, cprod="NN-VINC"),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+                    else:
+                        importar_nfe(
+                            req=_build_r4_import_req(integrity_ctx, 2024),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+        rollback_spy.assert_called_once()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory,use_vinculo_endpoint", [
+    pytest.param(
+        lambda: _FakePgOrig(
+            'insert or update on table "nfe_importadas" violates foreign key constraint "fk_nfe_importadas_empresa" (chave_acesso)',
+            pgcode="23503",
+            constraint_name="fk_nfe_importadas_empresa",
+        ),
+        False,
+        id="fk_nfe_importadas",
+    ),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'insert or update on table "produtos_vinculo_xml" violates foreign key constraint "fk_vinculo_produto" (codigo_fornecedor)',
+            pgcode="23503",
+            constraint_name="fk_vinculo_produto",
+        ),
+        True,
+        id="fk_produtos_vinculo_xml",
+    ),
+])
+def test_r4_fk_violation_pgcode_23503_nao_mascara_409(integrity_ctx, orig_factory, use_vinculo_endpoint):
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(IntegrityError):
+                    if use_vinculo_endpoint:
+                        create_or_update_vinculo(
+                            req=_build_r4_vinculo_req(integrity_ctx, cprod="FK-VINC"),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+                    else:
+                        importar_nfe(
+                            req=_build_r4_import_req(integrity_ctx, 2025),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+        rollback_spy.assert_called_once()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("orig_factory,use_vinculo_endpoint", [
+    pytest.param(
+        lambda: _FakePgOrig(
+            'new row for relation "nfe_importadas" violates check constraint "ck_nfe_chave_acesso"',
+            pgcode="23514",
+            constraint_name="ck_nfe_chave_acesso",
+        ),
+        False,
+        id="check_chave_acesso",
+    ),
+    pytest.param(
+        lambda: _FakePgOrig(
+            'new row for relation "produtos_vinculo_xml" violates check constraint "ck_vinculo_codigo_fornecedor"',
+            pgcode="23514",
+            constraint_name="ck_vinculo_codigo_fornecedor",
+        ),
+        True,
+        id="check_codigo_fornecedor",
+    ),
+])
+def test_r4_check_violation_pgcode_23514_nao_mascara_409(integrity_ctx, orig_factory, use_vinculo_endpoint):
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=IntegrityError("INSERT", {}, orig_factory())):
+                with pytest.raises(IntegrityError):
+                    if use_vinculo_endpoint:
+                        create_or_update_vinculo(
+                            req=_build_r4_vinculo_req(integrity_ctx, cprod="CK-VINC"),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+                    else:
+                        importar_nfe(
+                            req=_build_r4_import_req(integrity_ctx, 2026),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+        rollback_spy.assert_called_once()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("case_kind", ["orig_none", "opaco_sem_unicidade", "pg_23505_outra_constraint"])
+def test_r4_integrity_error_orig_none_ou_opaco_nao_mascara_409(integrity_ctx, case_kind):
+    req = _build_r4_import_req(integrity_ctx, 2027)
+    if case_kind == "orig_none":
+        exc = IntegrityError(
+            "INSERT INTO nfe_importadas (empresa_id, chave_acesso) VALUES (1, '123')",
+            {},
+            Exception("placeholder"),
+        )
+        exc.orig = None
+    elif case_kind == "opaco_sem_unicidade":
+        exc = IntegrityError(
+            "INSERT",
+            {},
+            Exception("constraint failed involving nfe_importadas.empresa_id and nfe_importadas.chave_acesso"),
+        )
+    else:
+        exc = IntegrityError(
+            "INSERT",
+            {},
+            _FakePgOrig(
+                'duplicate key value violates unique constraint "uq_produtos_empresa_nome"',
+                pgcode="23505",
+                constraint_name="uq_produtos_empresa_nome",
+            ),
+        )
+
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=exc):
+                with pytest.raises(IntegrityError):
+                    importar_nfe(
+                        req=req,
+                        db=db,
+                        current_user=integrity_ctx["owner"],
+                        empresa=integrity_ctx["empresa"],
+                    )
+        rollback_spy.assert_called_once()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("use_vinculo_endpoint", [False, True], ids=["importar_nfe", "create_or_update_vinculo"])
+def test_r4_erro_generico_runtime_error_nao_vira_409(integrity_ctx, use_vinculo_endpoint):
+    db = SessionLocal()
+    try:
+        with patch.object(db, "rollback", wraps=db.rollback) as rollback_spy:
+            with patch.object(db, "commit", side_effect=RuntimeError("Falha transitória de rede no commit")):
+                with pytest.raises(RuntimeError):
+                    if use_vinculo_endpoint:
+                        create_or_update_vinculo(
+                            req=_build_r4_vinculo_req(integrity_ctx, cprod="GEN-VINC"),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+                    else:
+                        importar_nfe(
+                            req=_build_r4_import_req(integrity_ctx, 2028),
+                            db=db,
+                            current_user=integrity_ctx["owner"],
+                            empresa=integrity_ctx["empresa"],
+                        )
+        rollback_spy.assert_called_once()
     finally:
         db.close()
 
@@ -751,6 +1085,9 @@ def test_lock_deterministico_with_for_update_em_postgresql(integrity_ctx):
     )
     assert res.sucesso is True
     q_prod_lock.order_by.assert_called_once()
+    order_arg = q_prod_lock.order_by.call_args[0][0]
+    assert order_arg.compare(Produto.id.asc())
+    assert str(order_arg) == "produtos.id ASC"
     q_prod_lock.with_for_update.assert_called_once()
 
 

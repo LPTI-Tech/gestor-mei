@@ -80,23 +80,44 @@ def _validate_non_negative_finite(value: Optional[float], field_name: str) -> fl
 
 def _raise_nfe_integrity_conflict(exc: IntegrityError) -> None:
     """
-    Traduz exclusivamente violações conhecidas de unicidade de NF-e ou vínculo para HTTP 409,
-    sem revelar dados de outras empresas e sem mascarar IntegrityErrors genéricas.
+    Traduz exclusivamente violações comprovadas de unicidade de NF-e ou vínculo para HTTP 409,
+    sem revelar dados de outras empresas e sem mascarar NOT NULL, FK, CHECK ou IntegrityErrors genéricas.
     """
-    orig_msg = str(getattr(exc, "orig", exc)).lower()
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        raise exc
+
+    orig_msg = str(orig).lower()
+    sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if sqlstate is not None:
+        if str(sqlstate) != "23505":
+            raise exc
+    else:
+        if not (
+            "unique constraint failed" in orig_msg
+            or "duplicate key" in orig_msg
+            or "violates unique constraint" in orig_msg
+        ):
+            raise exc
+
+    constraint_name = (getattr(getattr(orig, "diag", None), "constraint_name", None) or "").lower()
+
     if (
-        "uq_empresa_nfe_chave" in orig_msg
-        or ("nfe_importadas" in orig_msg and "chave_acesso" in orig_msg)
+        constraint_name == "uq_empresa_nfe_chave"
+        or "uq_empresa_nfe_chave" in orig_msg
+        or ("nfe_importadas.empresa_id" in orig_msg and "nfe_importadas.chave_acesso" in orig_msg)
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Conflito de importação: esta NF-e já foi registrada para sua empresa."
         )
     if (
-        "uq_empresa_fornecedor_cprod" in orig_msg
+        constraint_name == "uq_empresa_fornecedor_cprod"
+        or "uq_empresa_fornecedor_cprod" in orig_msg
         or (
-            "produtos_vinculo_xml" in orig_msg
-            and ("codigo_fornecedor" in orig_msg or "fornecedor_cnpj" in orig_msg)
+            "produtos_vinculo_xml.empresa_id" in orig_msg
+            and "produtos_vinculo_xml.fornecedor_cnpj" in orig_msg
+            and "produtos_vinculo_xml.codigo_fornecedor" in orig_msg
         )
     ):
         raise HTTPException(
