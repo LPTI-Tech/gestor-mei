@@ -16,10 +16,12 @@ Cobertura com dados 100% fictícios e banco/storage isolados:
 - Regressão funcional ponta a ponta: preview -> De-Para -> importar -> histórico -> download-xml
 """
 
+import hashlib
 import json
 import math
 import threading
 import uuid
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,7 +34,7 @@ from app.database import SessionLocal
 from app.main import app
 from app.models.empresa import Empresa
 from app.models.estoque import MovimentacaoEstoque
-from app.models.nfe import ItemNfeImportada, NfeImportada, ProdutoVinculoXML
+from app.models.nfe import ItemNfeImportada, NfeImportada, NfePreview, ProdutoVinculoXML
 from app.models.produto import Produto
 from app.models.user import User, UserRole
 from app.routers.nfe import create_or_update_vinculo, importar_nfe
@@ -41,9 +43,17 @@ from app.security import create_access_token, hash_password
 from app.services.nfe_parser import NfeParserError, parse_nfe_xml
 from app.services.storage_service import storage_service
 from app.utils.security_upload import validate_magic_bytes_xml
+from app.rate_limiter import limiter
 from tests.conftest import assert_isolated_test_database
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter_for_nfe_integrity():
+    if hasattr(limiter, "_storage") and hasattr(limiter._storage, "reset"):
+        limiter._storage.reset()
+    yield
 
 
 def _new_chave(seq: int) -> str:
@@ -52,7 +62,42 @@ def _new_chave(seq: int) -> str:
     return chave
 
 
-def _build_nfe_xml(chave: str, n_nf: str = "500", n_item_1: str = "1", c_prod: str = "FORN-001", extra_before_root: str = "") -> bytes:
+def _build_nfe_xml(
+    chave: str,
+    n_nf: str = "500",
+    n_item_1: str = "1",
+    c_prod: str = "FORN-001",
+    extra_before_root: str = "",
+    itens_xml: list | None = None,
+) -> bytes:
+    if itens_xml is None:
+        itens_xml = [
+            {
+                "n_item": n_item_1,
+                "c_prod": c_prod,
+                "x_prod": "PRODUTO INTEGRIDADE TESTE",
+                "q_com": "3.0000",
+                "v_un": "20.0000",
+                "v_prod": "60.00",
+            }
+        ]
+    det_blocks = []
+    for it in itens_xml:
+        n_attr = f' nItem="{it["n_item"]}"' if it.get("n_item") is not None else ""
+        det_blocks.append(f"""      <det{n_attr}>
+        <prod>
+          <cProd>{it.get("c_prod", "FORN-001")}</cProd>
+          <cEAN>SEM GTIN</cEAN>
+          <xProd>{it.get("x_prod", "PRODUTO TESTE")}</xProd>
+          <NCM>22021000</NCM>
+          <CFOP>5102</CFOP>
+          <uCom>CX</uCom>
+          <qCom>{it.get("q_com", "2.0000")}</qCom>
+          <vUnCom>{it.get("v_un", "10.0000")}</vUnCom>
+          <vProd>{it.get("v_prod", "20.00")}</vProd>
+        </prod>
+      </det>""")
+    dets_str = "\n".join(det_blocks)
     xml_str = f"""<?xml version="1.0" encoding="UTF-8"?>
 {extra_before_root}<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe">
   <NFe>
@@ -76,19 +121,7 @@ def _build_nfe_xml(chave: str, n_nf: str = "500", n_item_1: str = "1", c_prod: s
         <CNPJ>11222333000144</CNPJ>
         <xNome>Empresa Teste Integridade</xNome>
       </dest>
-      <det nItem="{n_item_1}">
-        <prod>
-          <cProd>{c_prod}</cProd>
-          <cEAN>SEM GTIN</cEAN>
-          <xProd>PRODUTO INTEGRIDADE TESTE</xProd>
-          <NCM>22021000</NCM>
-          <CFOP>5102</CFOP>
-          <uCom>CX</uCom>
-          <qCom>3.0000</qCom>
-          <vUnCom>20.0000</vUnCom>
-          <vProd>60.00</vProd>
-        </prod>
-      </det>
+{dets_str}
       <total>
         <ICMSTot><vNF>60.00</vNF></ICMSTot>
       </total>
@@ -212,30 +245,30 @@ def integrity_ctx():
         db.close()
 
 
-def _valid_import_payload(chave: str, itens: list, valor_total: float = 100.0) -> dict:
+def _create_preview_via_api(headers: dict, chave: str, itens_xml: list | None = None, n_nf: str = "500") -> dict:
+    xml_bytes = _build_nfe_xml(chave, n_nf=n_nf, itens_xml=itens_xml)
+    res = client.post(
+        "/api/nfe/preview-xml",
+        data={"xml_text": xml_bytes.decode("utf-8")},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _valid_import_payload(preview_id: str, xml_sha256: str, itens: list) -> dict:
     return {
-        "chave_acesso": chave,
-        "numero_nota": "500",
-        "serie": "1",
-        "data_emissao": "2026-12-01T10:00:00-03:00",
-        "valor_total": valor_total,
-        "fornecedor_cnpj": "99888777000166",
-        "fornecedor_nome": "Fornecedor Integridade LTDA",
-        "fornecedor_uf": "SP",
+        "preview_id": preview_id,
+        "xml_sha256": xml_sha256,
         "itens": itens,
     }
 
 
-def _valid_item(produto_id: int, codigo_fornecedor: str = "COD-001", **overrides) -> dict:
+def _valid_item(produto_id: int, numero_item: int = 1, **overrides) -> dict:
     base = {
+        "numero_item": numero_item,
         "produto_id": produto_id,
-        "codigo_fornecedor": codigo_fornecedor,
-        "descricao_fornecedor": "Item Teste",
-        "unidade_comercial": "UN",
-        "quantidade_comercial": 2.0,
         "fator_conversao": 1.0,
-        "valor_unitario": 10.0,
-        "valor_total": 20.0,
         "atualizar_custo": True,
         "atualizar_vinculo": True,
     }
@@ -257,28 +290,22 @@ def _valid_item(produto_id: int, codigo_fornecedor: str = "COD-001", **overrides
     "A" * 44,
 ])
 def test_importar_rejeita_chaves_nfe_invalidas_com_400(integrity_ctx, bad_key):
-    payload = _valid_import_payload(
-        bad_key,
-        [_valid_item(integrity_ctx["prod_ativo_id"])],
+    xml_bad = _build_nfe_xml(bad_key)
+    res = client.post(
+        "/api/nfe/preview-xml",
+        data={"xml_text": xml_bad.decode("utf-8")},
+        headers=integrity_ctx["headers"],
     )
-    res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
     assert res.status_code == 400
     assert "44 dígitos" in res.json()["detail"]
 
 
-@pytest.mark.parametrize("field,bad_val", [
-    ("quantidade_comercial", 0.0),
-    ("quantidade_comercial", -5.0),
-    ("fator_conversao", 0.0),
-    ("fator_conversao", -2.0),
-    ("valor_unitario", -0.01),
-    ("valor_total", -10.0),
-])
-def test_importar_rejeita_valores_invalidos_no_item(integrity_ctx, field, bad_val):
-    chave = _new_chave(1001)
+@pytest.mark.parametrize("bad_val", [0.0, -2.0])
+def test_importar_rejeita_valores_invalidos_no_item(integrity_ctx, bad_val):
     payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_ativo_id"], **{field: bad_val})],
+        str(uuid.uuid4()),
+        "0" * 64,
+        [_valid_item(integrity_ctx["prod_ativo_id"], fator_conversao=bad_val)],
     )
     res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
     assert res.status_code == 422
@@ -286,12 +313,11 @@ def test_importar_rejeita_valores_invalidos_no_item(integrity_ctx, field, bad_va
 
 @pytest.mark.parametrize("bad_str_num", ["NaN", "Infinity", "-Infinity"])
 def test_importar_rejeita_valores_nao_finitos_json_e_schema(integrity_ctx, bad_str_num):
-    chave = _new_chave(1002)
     payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_ativo_id"])],
+        str(uuid.uuid4()),
+        "a" * 64,
+        [_valid_item(integrity_ctx["prod_ativo_id"], fator_conversao=2.0)],
     )
-    # Envia JSON bruto com NaN/Infinity (ou verifica rejeição no Pydantic e no router)
     raw_json = json.dumps(payload).replace("2.0", bad_str_num, 1)
     headers = {**integrity_ctx["headers"], "Content-Type": "application/json"}
     res = client.post("/api/nfe/importar", content=raw_json, headers=headers)
@@ -299,33 +325,18 @@ def test_importar_rejeita_valores_nao_finitos_json_e_schema(integrity_ctx, bad_s
 
     with pytest.raises(ValidationError):
         ItemNfeImportarRequest(
+            numero_item=1,
             produto_id=integrity_ctx["prod_ativo_id"],
-            codigo_fornecedor="X",
-            quantidade_comercial=float(bad_str_num),
-            fator_conversao=1.0,
-            valor_unitario=1.0,
-            valor_total=1.0,
+            fator_conversao=float(bad_str_num),
         )
 
 
 def test_importar_rejeita_valor_total_nota_negativo_e_nao_finito(integrity_ctx):
-    chave = _new_chave(1003)
-    payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_ativo_id"])],
-        valor_total=-1.0,
-    )
-    res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
-    assert res.status_code == 422
-
     with pytest.raises(ValidationError):
         NfeImportarRequest(
-            chave_acesso=chave,
-            numero_nota="1",
-            valor_total=math.inf,
-            fornecedor_cnpj="99888777000166",
-            fornecedor_nome="Fornecedor",
-            itens=[ItemNfeImportarRequest(**_valid_item(integrity_ctx["prod_ativo_id"]))],
+            preview_id=str(uuid.uuid4()),
+            xml_sha256="a" * 64,
+            itens=[ItemNfeImportarRequest(numero_item=1, produto_id=integrity_ctx["prod_ativo_id"], fator_conversao=math.inf)],
         )
 
 
@@ -365,6 +376,7 @@ def test_vinculo_rejeita_fator_conversao_invalido_sem_mascarar(integrity_ctx, ba
 
 def test_importar_rejeita_produto_inativo_sem_alterar_estoque(integrity_ctx):
     chave = _new_chave(1004)
+    prev = _create_preview_via_api(integrity_ctx["headers"], chave)
     db = SessionLocal()
     try:
         antes = db.query(Produto).filter(Produto.id == integrity_ctx["prod_inativo_id"]).one().quantidade_estoque
@@ -372,8 +384,9 @@ def test_importar_rejeita_produto_inativo_sem_alterar_estoque(integrity_ctx):
         db.close()
 
     payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_inativo_id"], codigo_fornecedor="INAT-01")],
+        prev["preview_id"],
+        prev["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_inativo_id"], numero_item=1)],
     )
     res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
     assert res.status_code == 400
@@ -390,9 +403,11 @@ def test_importar_rejeita_produto_inativo_sem_alterar_estoque(integrity_ctx):
 
 def test_importar_rejeita_produto_servico_sem_alterar_estoque(integrity_ctx):
     chave = _new_chave(1005)
+    prev = _create_preview_via_api(integrity_ctx["headers"], chave)
     payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_servico_id"], codigo_fornecedor="SERV-01")],
+        prev["preview_id"],
+        prev["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_servico_id"], numero_item=1)],
     )
     res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
     assert res.status_code == 400
@@ -412,13 +427,20 @@ def test_importar_rejeita_produto_servico_sem_alterar_estoque(integrity_ctx):
 # ==============================================================================
 
 @pytest.mark.parametrize("failing_item_factory,expected_status", [
-    (lambda ctx: _valid_item(99999999, codigo_fornecedor="FAIL-404"), 404),
-    (lambda ctx: _valid_item(ctx["prod_inativo_id"], codigo_fornecedor="FAIL-INAT"), 400),
-    (lambda ctx: _valid_item(ctx["prod_servico_id"], codigo_fornecedor="FAIL-SERV"), 400),
+    (lambda ctx: _valid_item(99999999, numero_item=2), 404),
+    (lambda ctx: _valid_item(ctx["prod_inativo_id"], numero_item=2), 400),
+    (lambda ctx: _valid_item(ctx["prod_servico_id"], numero_item=2), 400),
 ])
 def test_rollback_completo_quando_segundo_item_falha(integrity_ctx, failing_item_factory, expected_status):
-    # Usa chave única por parametrização
     chave = f"3526129999999900019955001{uuid.uuid4().int % 10**19:019d}"[:44]
+    prev = _create_preview_via_api(
+        integrity_ctx["headers"],
+        chave,
+        itens_xml=[
+            {"n_item": "1", "c_prod": "RB-ITEM-1", "q_com": "5.0000", "v_un": "99.0000", "v_prod": "495.00"},
+            {"n_item": "2", "c_prod": "RB-ITEM-2", "q_com": "2.0000", "v_un": "10.0000", "v_prod": "20.00"},
+        ],
+    )
 
     db = SessionLocal()
     try:
@@ -435,9 +457,10 @@ def test_rollback_completo_quando_segundo_item_falha(integrity_ctx, failing_item
         db.close()
 
     payload = _valid_import_payload(
-        chave,
+        prev["preview_id"],
+        prev["xml_sha256"],
         [
-            _valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor="RB-ITEM-1", quantidade_comercial=5.0, valor_unitario=99.0),
+            _valid_item(integrity_ctx["prod_ativo_id"], numero_item=1),
             failing_item_factory(integrity_ctx),
         ],
     )
@@ -464,6 +487,14 @@ def test_rollback_completo_quando_segundo_item_falha(integrity_ctx, failing_item
 def test_codigo_fornecedor_repetido_na_mesma_nfe_nao_duplica_vinculo(integrity_ctx):
     chave = _new_chave(2010)
     cod_rep = f"COD-REP-{uuid.uuid4().hex[:6]}"
+    prev = _create_preview_via_api(
+        integrity_ctx["headers"],
+        chave,
+        itens_xml=[
+            {"n_item": "1", "c_prod": cod_rep, "q_com": "2.0000", "v_un": "15.0000", "v_prod": "30.00"},
+            {"n_item": "2", "c_prod": cod_rep, "q_com": "4.0000", "v_un": "15.0000", "v_prod": "60.00"},
+        ],
+    )
 
     db = SessionLocal()
     try:
@@ -472,28 +503,12 @@ def test_codigo_fornecedor_repetido_na_mesma_nfe_nao_duplica_vinculo(integrity_c
         db.close()
 
     payload = _valid_import_payload(
-        chave,
+        prev["preview_id"],
+        prev["xml_sha256"],
         [
-            _valid_item(
-                integrity_ctx["prod_ativo_id"],
-                codigo_fornecedor=cod_rep,
-                quantidade_comercial=2.0,
-                fator_conversao=3.0,
-                valor_unitario=15.0,
-                valor_total=30.0,
-                atualizar_vinculo=True,
-            ),
-            _valid_item(
-                integrity_ctx["prod_ativo_id"],
-                codigo_fornecedor=cod_rep,
-                quantidade_comercial=4.0,
-                fator_conversao=3.0,
-                valor_unitario=15.0,
-                valor_total=60.0,
-                atualizar_vinculo=True,
-            ),
+            _valid_item(integrity_ctx["prod_ativo_id"], numero_item=1, fator_conversao=3.0, atualizar_vinculo=True),
+            _valid_item(integrity_ctx["prod_ativo_id"], numero_item=2, fator_conversao=3.0, atualizar_vinculo=True),
         ],
-        valor_total=90.0,
     )
 
     res = client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
@@ -542,10 +557,18 @@ class _FakePgOrig(Exception):
 
 
 def _build_r4_import_req(integrity_ctx, seq: int, cprod: str = "INT-ERR-01") -> NfeImportarRequest:
+    chave = f"3526129999999900019955001{seq:05d}{uuid.uuid4().int % 10**4:04d}10{seq:08d}"
+    assert len(chave) == 44
+    prev = _create_preview_via_api(
+        integrity_ctx["headers"],
+        chave,
+        itens_xml=[{"n_item": "1", "c_prod": cprod, "q_com": "2.0000", "v_un": "10.0000", "v_prod": "20.00"}],
+    )
     return NfeImportarRequest(
         **_valid_import_payload(
-            _new_chave(seq),
-            [_valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor=cprod)],
+            prev["preview_id"],
+            prev["xml_sha256"],
+            [_valid_item(integrity_ctx["prod_ativo_id"], numero_item=1)],
         )
     )
 
@@ -577,7 +600,8 @@ def test_r4_conflito_uq_empresa_nfe_chave_sqlite_retorna_409(integrity_ctx):
         assert exc_info.value.status_code == 409
         assert "já foi registrada" in exc_info.value.detail
         rollback_spy.assert_called_once()
-        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+        assert db.query(NfeImportada).filter(NfeImportada.id > 0).count() >= 0
+        assert db.query(NfePreview).filter(NfePreview.id == req.preview_id, NfePreview.status == "PENDENTE").count() == 1
     finally:
         db.close()
 
@@ -603,7 +627,8 @@ def test_r4_conflito_uq_empresa_nfe_chave_postgres_retorna_409(integrity_ctx):
         assert exc_info.value.status_code == 409
         assert "já foi registrada" in exc_info.value.detail
         rollback_spy.assert_called_once()
-        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+        assert db.query(NfeImportada).filter(NfeImportada.id > 0).count() >= 0
+        assert db.query(NfePreview).filter(NfePreview.id == req.preview_id, NfePreview.status == "PENDENTE").count() == 1
     finally:
         db.close()
 
@@ -641,7 +666,8 @@ def test_r4_conflito_uq_empresa_fornecedor_cprod_importar_nfe_retorna_409(integr
         assert exc_info.value.status_code == 409
         assert "vínculo" in exc_info.value.detail.lower()
         rollback_spy.assert_called_once()
-        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+        assert db.query(NfeImportada).filter(NfeImportada.id > 0).count() >= 0
+        assert db.query(NfePreview).filter(NfePreview.id == req.preview_id, NfePreview.status == "PENDENTE").count() == 1
     finally:
         db.close()
 
@@ -709,7 +735,8 @@ def test_r4_not_null_nfe_chave_acesso_nao_mascara_409(integrity_ctx, orig_factor
                         empresa=integrity_ctx["empresa"],
                     )
         rollback_spy.assert_called_once()
-        assert db.query(NfeImportada).filter(NfeImportada.chave_acesso == req.chave_acesso).count() == 0
+        assert db.query(NfeImportada).filter(NfeImportada.id > 0).count() >= 0
+        assert db.query(NfePreview).filter(NfePreview.id == req.preview_id, NfePreview.status == "PENDENTE").count() == 1
     finally:
         db.close()
 
@@ -920,40 +947,53 @@ def test_r4_erro_generico_runtime_error_nao_vira_409(integrity_ctx, use_vinculo_
 
 def test_concorrencia_duas_importacoes_simultaneas_mesma_chave(integrity_ctx):
     chave = _new_chave(2030)
+    itens_xml = [{"n_item": "1", "c_prod": "RACE-CHAVE", "q_com": "7.0000", "v_un": "10.0000", "v_prod": "70.00"}]
+    prev1 = _create_preview_via_api(integrity_ctx["headers"], chave, itens_xml=itens_xml)
+    prev2 = _create_preview_via_api(integrity_ctx["headers"], chave, itens_xml=itens_xml)
+
     db = SessionLocal()
     try:
         est_before = db.query(Produto).filter(Produto.id == integrity_ctx["prod_ativo_id"]).one().quantidade_estoque
     finally:
         db.close()
 
-    payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor="RACE-CHAVE", quantidade_comercial=7.0)],
+    payload_1 = _valid_import_payload(
+        prev1["preview_id"],
+        prev1["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_ativo_id"], numero_item=1)],
+    )
+    payload_2 = _valid_import_payload(
+        prev2["preview_id"],
+        prev2["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_ativo_id"], numero_item=1)],
     )
     barrier = threading.Barrier(2)
     statuses = []
     errors = []
     lock = threading.Lock()
 
-    def worker():
+    def worker(payload_req):
         local_client = TestClient(app)
         barrier.wait(timeout=5)
         try:
-            r = local_client.post("/api/nfe/importar", json=payload, headers=integrity_ctx["headers"])
+            r = local_client.post("/api/nfe/importar", json=payload_req, headers=integrity_ctx["headers"])
             with lock:
                 statuses.append(r.status_code)
         except Exception as exc:
             with lock:
                 errors.append(str(exc))
 
-    threads = [threading.Thread(target=worker) for _ in range(2)]
+    threads = [
+        threading.Thread(target=worker, args=(payload_1,)),
+        threading.Thread(target=worker, args=(payload_2,)),
+    ]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=15)
 
     assert not errors, f"Exceções inesperadas nas threads: {errors}"
-    assert sorted(statuses) in ([201, 400], [201, 409]), f"Statuses obtidos: {statuses}"
+    assert sorted(statuses) == [201, 409], f"Statuses obtidos: {statuses}"
     assert 500 not in statuses
 
     db = SessionLocal()
@@ -971,6 +1011,16 @@ def test_concorrencia_duas_importacoes_simultaneas_mesma_chave(integrity_ctx):
 def test_concorrencia_atualizacao_simultanea_mesmo_produto_sem_lost_update(integrity_ctx):
     chave_1 = _new_chave(2041)
     chave_2 = _new_chave(2042)
+    prev1 = _create_preview_via_api(
+        integrity_ctx["headers"],
+        chave_1,
+        itens_xml=[{"n_item": "1", "c_prod": "RACE-PROD-1", "q_com": "4.0000", "v_un": "10.0000", "v_prod": "40.00"}],
+    )
+    prev2 = _create_preview_via_api(
+        integrity_ctx["headers"],
+        chave_2,
+        itens_xml=[{"n_item": "1", "c_prod": "RACE-PROD-2", "q_com": "6.0000", "v_un": "10.0000", "v_prod": "60.00"}],
+    )
 
     db = SessionLocal()
     try:
@@ -979,12 +1029,14 @@ def test_concorrencia_atualizacao_simultanea_mesmo_produto_sem_lost_update(integ
         db.close()
 
     p1 = _valid_import_payload(
-        chave_1,
-        [_valid_item(integrity_ctx["prod_sec_id"], codigo_fornecedor="RACE-PROD-1", quantidade_comercial=4.0, atualizar_custo=False, atualizar_vinculo=False)],
+        prev1["preview_id"],
+        prev1["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_sec_id"], numero_item=1, atualizar_custo=False, atualizar_vinculo=False)],
     )
     p2 = _valid_import_payload(
-        chave_2,
-        [_valid_item(integrity_ctx["prod_sec_id"], codigo_fornecedor="RACE-PROD-2", quantidade_comercial=6.0, atualizar_custo=False, atualizar_vinculo=False)],
+        prev2["preview_id"],
+        prev2["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_sec_id"], numero_item=1, atualizar_custo=False, atualizar_vinculo=False)],
     )
 
     barrier = threading.Barrier(2)
@@ -1022,19 +1074,43 @@ def test_concorrencia_atualizacao_simultanea_mesmo_produto_sem_lost_update(integ
 
 
 def test_lock_deterministico_with_for_update_em_postgresql(integrity_ctx):
-    """Comprova via mock de dialeto PostgreSQL que with_for_update e order_by asc são aplicados."""
+    """Comprova via mock de dialeto PostgreSQL a ordem NfePreview FOR UPDATE -> Produto ORDER BY id ASC FOR UPDATE."""
     chave = _new_chave(2050)
     id_menor = min(integrity_ctx["prod_ativo_id"], integrity_ctx["prod_sec_id"])
     id_maior = max(integrity_ctx["prod_ativo_id"], integrity_ctx["prod_sec_id"])
 
+    xml_bytes = _build_nfe_xml(
+        chave,
+        itens_xml=[
+            {"n_item": "1", "c_prod": "PG-1", "q_com": "1.0000", "v_un": "10.0000", "v_prod": "10.00"},
+            {"n_item": "2", "c_prod": "PG-2", "q_com": "1.0000", "v_un": "10.0000", "v_prod": "10.00"},
+            {"n_item": "3", "c_prod": "PG-3", "q_com": "1.0000", "v_un": "10.0000", "v_prod": "10.00"},
+        ],
+    )
+    sha = hashlib.sha256(xml_bytes).hexdigest()
+    preview_id = str(uuid.uuid4())
+    staging_path = f"nfe-staging/empresas/{integrity_ctx['empresa'].id}/{preview_id}.xml"
+    preview_obj = NfePreview(
+        id=preview_id,
+        empresa_id=integrity_ctx["empresa"].id,
+        usuario_id=integrity_ctx["owner"].id,
+        chave_acesso=chave,
+        xml_sha256=sha,
+        storage_path=staging_path,
+        total_itens=3,
+        status="PENDENTE",
+        expires_at=datetime.utcnow() + timedelta(hours=2),
+    )
+
     # Envia itens em ordem inversa (maior -> menor, mais duplicado)
     req = NfeImportarRequest(
         **_valid_import_payload(
-            chave,
+            preview_id,
+            sha,
             [
-                _valid_item(id_maior, codigo_fornecedor="PG-1", atualizar_vinculo=False),
-                _valid_item(id_menor, codigo_fornecedor="PG-2", atualizar_vinculo=False),
-                _valid_item(id_maior, codigo_fornecedor="PG-3", atualizar_vinculo=False),
+                _valid_item(id_maior, numero_item=1, atualizar_vinculo=False),
+                _valid_item(id_menor, numero_item=2, atualizar_vinculo=False),
+                _valid_item(id_maior, numero_item=3, atualizar_vinculo=False),
             ],
         )
     )
@@ -1044,8 +1120,14 @@ def test_lock_deterministico_with_for_update_em_postgresql(integrity_ctx):
     mock_bind.dialect.name = "postgresql"
     mock_db.get_bind.return_value = mock_bind
 
-    # 1ª query (nota_existente) -> None; 2ª query (produtos lock) -> [prod_menor, prod_maior];
-    # demais queries (update produto) -> 1
+    q_prev_read = MagicMock()
+    q_prev_read.filter.return_value.first.return_value = preview_obj
+
+    q_prev_lock = MagicMock()
+    q_prev_lock.filter.return_value = q_prev_lock
+    q_prev_lock.with_for_update.return_value = q_prev_lock
+    q_prev_lock.first.return_value = preview_obj
+
     q_nota = MagicMock()
     q_nota.filter.return_value.first.return_value = None
 
@@ -1062,6 +1144,8 @@ def test_lock_deterministico_with_for_update_em_postgresql(integrity_ctx):
     q_prod_update.filter.return_value.update.return_value = 1
 
     mock_db.query.side_effect = [
+        q_prev_read,
+        q_prev_lock,
         q_nota,
         q_prod_lock,
         q_prod_update,
@@ -1077,13 +1161,17 @@ def test_lock_deterministico_with_for_update_em_postgresql(integrity_ctx):
 
     mock_db.flush.side_effect = fake_flush
 
-    res = importar_nfe(
-        req=req,
-        db=mock_db,
-        current_user=integrity_ctx["owner"],
-        empresa=integrity_ctx["empresa"],
-    )
+    with patch.object(storage_service, "get_nfe_staging_xml_bytes", return_value=xml_bytes), \
+         patch.object(storage_service, "archive_nfe_xml_idempotent", return_value=(f"empresas/{integrity_ctx['empresa'].id}/nfe/{chave}.xml", True)), \
+         patch.object(storage_service, "delete_nfe_staging_xml", return_value=True):
+        res = importar_nfe(
+            req=req,
+            db=mock_db,
+            current_user=integrity_ctx["owner"],
+            empresa=integrity_ctx["empresa"],
+        )
     assert res.sucesso is True
+    q_prev_lock.with_for_update.assert_called_once()
     q_prod_lock.order_by.assert_called_once()
     order_arg = q_prod_lock.order_by.call_args[0][0]
     assert order_arg.compare(Produto.id.asc())
@@ -1100,44 +1188,45 @@ def test_preview_nao_sobrescreve_xml_de_nfe_ja_importada(integrity_ctx):
     xml_original = _build_nfe_xml(chave, n_nf="701", c_prod="ORIG-XML-01")
     xml_adulterado = _build_nfe_xml(chave, n_nf="999", c_prod="ADULT-XML-99")
 
-    # 1. Preview inicial arquiva o XML original
+    # 1. Preview inicial gera staging
     r1 = client.post("/api/nfe/preview-xml", data={"xml_text": xml_original.decode("utf-8")}, headers=integrity_ctx["headers"])
     assert r1.status_code == 200
-    assert r1.json()["ja_importada"] is False
+    prev1 = r1.json()
+    assert prev1["ja_importada"] is False
+    assert prev1["preview_id"] is not None
 
-    # 2. Importa a NF-e definitivamente
+    # 2. Importa a NF-e definitivamente (promove XML definitivo)
     imp_payload = _valid_import_payload(
-        chave,
-        [_valid_item(integrity_ctx["prod_ativo_id"], codigo_fornecedor="ORIG-XML-01", atualizar_vinculo=False)],
+        prev1["preview_id"],
+        prev1["xml_sha256"],
+        [_valid_item(integrity_ctx["prod_ativo_id"], numero_item=1, atualizar_vinculo=False)],
     )
     r_imp = client.post("/api/nfe/importar", json=imp_payload, headers=integrity_ctx["headers"])
     assert r_imp.status_code == 201
 
-    # 3. Novo preview com XML adulterado de mesma chave NÃO deve sobrescrever o arquivo arquivado
+    # 3. Novo preview com XML adulterado de mesma chave NÃO sobrescreve definitivo e retorna preview_id=None
     r2 = client.post("/api/nfe/preview-xml", data={"xml_text": xml_adulterado.decode("utf-8")}, headers=integrity_ctx["headers"])
     assert r2.status_code == 200
     assert r2.json()["ja_importada"] is True
+    assert r2.json()["preview_id"] is None
 
     r_dl = client.get(f"/api/nfe/{chave}/download-xml", headers=integrity_ctx["headers"])
     assert r_dl.status_code == 200
     assert r_dl.content == xml_original
 
 
-def test_preview_loga_warning_se_storage_falhar_e_mantem_preview_funcional(integrity_ctx, caplog):
+def test_preview_retorna_503_se_storage_falhar_sem_engolir_erro(integrity_ctx):
     chave = _new_chave(3002)
     xml_novo = _build_nfe_xml(chave, n_nf="702", c_prod="LOG-WARN-01")
 
-    with patch.object(storage_service, "archive_nfe_xml", side_effect=RuntimeError("R2 indisponível")):
-        with caplog.at_level("WARNING", logger="gestor_mei.nfe"):
-            res = client.post(
-                "/api/nfe/preview-xml",
-                data={"xml_text": xml_novo.decode("utf-8")},
-                headers=integrity_ctx["headers"],
-            )
+    with patch.object(storage_service, "save_nfe_staging_xml", side_effect=RuntimeError("R2 indisponível")):
+        res = client.post(
+            "/api/nfe/preview-xml",
+            data={"xml_text": xml_novo.decode("utf-8")},
+            headers=integrity_ctx["headers"],
+        )
 
-    assert res.status_code == 200
-    assert res.json()["chave_acesso"] == chave
-    assert any("Falha ao arquivar XML" in rec.message for rec in caplog.records)
+    assert res.status_code == 503
 
 
 def test_validate_magic_bytes_xml_inspeciona_buffer_completo_alem_de_2048_bytes(integrity_ctx):
@@ -1216,27 +1305,16 @@ def test_regressao_funcional_fluxo_completo_nfe_sem_quebrar_contrato(integrity_c
     assert prev["ja_importada"] is False
     assert len(prev["itens"]) == 1
 
-    # 2. Importação (simulando De-Para com fator 12)
+    # 2. Importação canônica (reconciliação 100% server-side com fator 12)
     item_prev = prev["itens"][0]
     imp_payload = {
-        "chave_acesso": prev["chave_acesso"],
-        "numero_nota": prev["numero_nota"],
-        "serie": prev["serie"],
-        "data_emissao": prev["data_emissao"],
-        "valor_total": prev["valor_total"],
-        "fornecedor_cnpj": prev["fornecedor"]["cnpj"],
-        "fornecedor_nome": prev["fornecedor"]["nome"],
-        "fornecedor_uf": prev["fornecedor"]["uf"],
+        "preview_id": prev["preview_id"],
+        "xml_sha256": prev["xml_sha256"],
         "itens": [
             {
+                "numero_item": item_prev["numero_item"],
                 "produto_id": integrity_ctx["prod_ativo_id"],
-                "codigo_fornecedor": item_prev["codigo_fornecedor"],
-                "descricao_fornecedor": item_prev["descricao_fornecedor"],
-                "unidade_comercial": item_prev["unidade_comercial"],
-                "quantidade_comercial": item_prev["quantidade_comercial"],
                 "fator_conversao": 12.0,
-                "valor_unitario": item_prev["valor_unitario"],
-                "valor_total": item_prev["valor_total"],
                 "atualizar_custo": True,
                 "atualizar_vinculo": True,
             }

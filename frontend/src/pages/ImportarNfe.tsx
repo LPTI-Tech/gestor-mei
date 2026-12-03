@@ -253,6 +253,11 @@ export const ImportarNfe: React.FC = () => {
   const handleConfirmarImportacao = async () => {
     if (!preview) return;
 
+    if (!preview.preview_id || !preview.xml_sha256) {
+      setErrorMsg('Este preview não pode ser importado (nota já importada ou sessão expirada). Reenvie o arquivo XML.');
+      return;
+    }
+
     // Valida se todos os itens possuem produto vinculado
     const pendentes = itensPreview.filter((it) => !it.produto_id_vinculado);
     if (pendentes.length > 0) {
@@ -265,23 +270,12 @@ export const ImportarNfe: React.FC = () => {
       setErrorMsg(null);
 
       const payload = {
-        chave_acesso: preview.chave_acesso,
-        numero_nota: preview.numero_nota,
-        serie: preview.serie,
-        data_emissao: preview.data_emissao,
-        valor_total: preview.valor_total,
-        fornecedor_cnpj: preview.fornecedor.cnpj,
-        fornecedor_nome: preview.fornecedor.nome,
-        fornecedor_uf: preview.fornecedor.uf,
+        preview_id: preview.preview_id,
+        xml_sha256: preview.xml_sha256,
         itens: itensPreview.map((it) => ({
+          numero_item: it.numero_item,
           produto_id: it.produto_id_vinculado!,
-          codigo_fornecedor: it.codigo_fornecedor,
-          descricao_fornecedor: it.descricao_fornecedor,
-          unidade_comercial: it.unidade_comercial,
-          quantidade_comercial: it.quantidade_comercial,
           fator_conversao: it.fator_conversao,
-          valor_unitario: it.valor_unitario,
-          valor_total: it.valor_total,
           atualizar_custo: it.atualizar_custo ?? true,
           atualizar_vinculo: it.atualizar_vinculo ?? true,
         })),
@@ -296,8 +290,15 @@ export const ImportarNfe: React.FC = () => {
       // Atualiza lista de produtos com os novos saldos
       carregarProdutos();
     } catch (err: any) {
+      const statusCode = err.response?.status;
       const detail = err.response?.data?.detail || 'Erro ao importar NF-e.';
-      setErrorMsg(detail);
+      if (statusCode === 410) {
+        setErrorMsg(`${detail} Reenvie o arquivo XML para gerar um novo preview.`);
+        setPreview(null);
+        setItensPreview([]);
+      } else {
+        setErrorMsg(detail);
+      }
     } finally {
       setLoading(false);
     }

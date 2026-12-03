@@ -1,23 +1,32 @@
 from typing import List, Optional, Dict, Tuple
+from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
+import hmac
 import logging
 import math
 import re
+import uuid
 
 from app.database import get_db
 from app.models.empresa import Empresa
 from app.models.user import User
 from app.models.produto import Produto
 from app.models.estoque import MovimentacaoEstoque
-from app.models.nfe import ProdutoVinculoXML, NfeImportada, ItemNfeImportada
+from app.models.nfe import ProdutoVinculoXML, NfeImportada, ItemNfeImportada, NfePreview
 from app.dependencies import get_current_user, get_current_empresa, require_non_operator
 from app.services.nfe_parser import parse_nfe_xml, NfeParserError
-from app.services.storage_service import storage_service, validate_nfe_chave_acesso
+from app.services.storage_service import (
+    storage_service,
+    validate_nfe_chave_acesso,
+    NfeStorageUnavailableError,
+    NfeDefinitiveXmlConflictError,
+)
 from app.schemas.nfe import (
     NfePreviewResponse,
     ItemNfePreview,
@@ -39,7 +48,40 @@ from app.rate_limiter import limiter
 
 logger = logging.getLogger("gestor_mei.nfe")
 
+NFE_PREVIEW_TTL_MINUTES = 120
+
 router = APIRouter(prefix="/nfe", tags=["XML NF-e - Entrada de Mercadorias"])
+
+
+def cleanup_expired_nfe_previews(db: Session, grace_minutes: int = 30) -> int:
+    """
+    Expira previews antigos (PENDENTE/EXPIRADO além do grace_minutes) e remove
+    seus objetos temporários de staging sem tocar em registros CONSUMIDO nem em XMLs definitivos.
+    """
+    cutoff = datetime.utcnow() - timedelta(minutes=grace_minutes)
+    query = db.query(NfePreview).filter(
+        NfePreview.status.in_(["PENDENTE", "EXPIRADO"]),
+        NfePreview.expires_at < cutoff,
+    )
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        query = query.with_for_update(skip_locked=True)
+
+    candidatos = query.all()
+    if not candidatos:
+        return 0
+
+    limpos = 0
+    for prev in candidatos:
+        prev.status = "EXPIRADO"
+        try:
+            storage_service.delete_nfe_staging_xml(prev.empresa_id, prev.storage_path)
+        except Exception as exc:
+            logger.warning(f"[NFE CLEANUP] Falha ao remover staging '{prev.storage_path}': {exc}")
+        limpos += 1
+
+    db.commit()
+    return limpos
 
 
 def _clean_digits(val: Optional[str]) -> str:
@@ -171,6 +213,7 @@ async def preview_nfe_xml(
 
     # Validação estrita de Magic Bytes e prevenção contra XML Bomb / XXE
     validate_magic_bytes_xml(xml_bytes)
+    xml_sha256 = hashlib.sha256(xml_bytes).hexdigest()
 
     try:
         parsed = parse_nfe_xml(xml_bytes)
@@ -181,27 +224,64 @@ async def preview_nfe_xml(
         )
 
     chave_acesso_parsed = parsed["chave_acesso"].strip()
-    validated_chave: Optional[str] = None
-    if chave_acesso_parsed:
-        try:
-            validated_chave = validate_nfe_chave_acesso(chave_acesso_parsed)
-        except ValueError as exc:
-            logger.warning(f"[NFE PREVIEW] Chave de acesso inválida ignorada no arquivamento: {exc}")
+    try:
+        validated_chave = validate_nfe_chave_acesso(chave_acesso_parsed)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chave de acesso NF-e inválida no XML. Deve conter exatamente 44 dígitos numéricos."
+        )
 
-    # Verifica se a nota já foi importada para a mesma empresa ANTES de arquivar
-    chave_lookup = validated_chave or chave_acesso_parsed
+    # Verifica se a nota já foi importada para a mesma empresa ANTES de gravar staging
     nota_previa = db.query(NfeImportada).filter(
         NfeImportada.empresa_id == empresa.id,
-        NfeImportada.chave_acesso == chave_lookup
+        NfeImportada.chave_acesso == validated_chave
     ).first()
 
-    # Arquivamento fiscal durável apenas quando a chave é válida e a NF-e ainda não foi importada
-    if xml_bytes and validated_chave and nota_previa is None:
+    preview_id: Optional[str] = None
+    preview_expires_at: Optional[datetime] = None
+
+    if nota_previa is None:
+        preview_id = str(uuid.uuid4())
+        now_utc = datetime.utcnow()
+        preview_expires_at = now_utc + timedelta(minutes=NFE_PREVIEW_TTL_MINUTES)
+
         try:
-            storage_service.archive_nfe_xml(empresa.id, validated_chave, xml_bytes)
+            storage_path = storage_service.save_nfe_staging_xml(empresa.id, preview_id, xml_bytes)
+        except NfeStorageUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc)
+            )
         except Exception as exc:
-            logger.warning(
-                f"[NFE PREVIEW] Falha ao arquivar XML da chave '{validated_chave}' para empresa {empresa.id}: {exc}"
+            logger.error(f"[NFE PREVIEW] Falha ao gravar XML de staging para empresa {empresa.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Não foi possível arquivar temporariamente o XML da NF-e. Tente novamente."
+            )
+
+        preview_row = NfePreview(
+            id=preview_id,
+            empresa_id=empresa.id,
+            usuario_id=current_user.id,
+            chave_acesso=validated_chave,
+            xml_sha256=xml_sha256,
+            storage_path=storage_path,
+            total_itens=len(parsed.get("itens", [])),
+            status="PENDENTE",
+            expires_at=preview_expires_at,
+            created_at=now_utc,
+        )
+        try:
+            db.add(preview_row)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            storage_service.delete_nfe_staging_xml(empresa.id, storage_path)
+            logger.error(f"[NFE PREVIEW] Falha ao registrar preview '{preview_id}': {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Erro ao registrar preview da NF-e."
             )
 
     ja_importada = (nota_previa is not None)
@@ -303,7 +383,10 @@ async def preview_nfe_xml(
         )
 
     return NfePreviewResponse(
-        chave_acesso=chave_acesso_parsed,
+        preview_id=preview_id,
+        xml_sha256=xml_sha256,
+        preview_expires_at=preview_expires_at,
+        chave_acesso=validated_chave,
         numero_nota=parsed["numero_nota"],
         serie=parsed["serie"],
         data_emissao=parsed["data_emissao"],
@@ -332,75 +415,213 @@ def importar_nfe(
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
-    Efetiva a entrada de mercadorias no estoque a partir dos dados do XML da NF-e:
-    1. Impede importação duplicada da mesma nota fiscal (mesma chave de acesso).
-    2. Registra o cabeçalho e fornecedor na tabela de histórico de importações.
-    3. Atualiza automaticamente a quantidade em estoque para cada produto.
-    4. Atualiza o custo unitário do produto.
-    5. Registra a movimentação de estoque (Tipo: ENTRADA, Motivo: Importação XML NF-e).
-    6. Atualiza o vínculo De-Para na tabela produtos_vinculo_xml para compras futuras.
+    Efetiva a entrada de mercadorias no estoque com reconciliação estrita server-side:
+    1. Valida itens/fatores e localiza o NfePreview do tenant (PENDENTE e não expirado).
+    2. Lê o XML original de staging, valida SHA-256 e re-parseia como única fonte fiscal.
+    3. Confere bijeção estrita de numero_item (nItem) e calcula quantidades/custos via Decimal.
+    4. Trava NfePreview e Produtos (ORDER BY id ASC FOR UPDATE no PostgreSQL) em transação única.
+    5. Promove o XML definitivo de forma idempotente (IfNoneMatch='*') antes do commit.
     """
-    try:
-        chave_acesso = validate_nfe_chave_acesso(req.chave_acesso.strip())
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Chave de acesso NF-e inválida. Deve conter exatamente 44 dígitos numéricos."
-        )
-
-    # 1. Impede importação duplicada da mesma nota
-    nota_existente = db.query(NfeImportada).filter(
-        NfeImportada.empresa_id == empresa.id,
-        NfeImportada.chave_acesso == chave_acesso
-    ).first()
-
-    if nota_existente:
-        data_formatada = nota_existente.data_importacao.strftime("%d/%m/%Y às %H:%M")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Esta NF-e (Chave: {chave_acesso}) já foi importada anteriormente para sua empresa em {data_formatada}. Não é permitido importar a mesma nota em duplicidade."
-        )
-
     if not req.itens:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Nenhum item informado para importação de estoque."
         )
 
-    # Validação defensiva de valores numéricos da nota e dos itens
-    valor_total_nota = _validate_non_negative_finite(req.valor_total, "valor_total")
+    seen_req_items = set()
     for idx, item in enumerate(req.itens, start=1):
-        _validate_positive_finite(item.quantidade_comercial, f"itens[{idx}].quantidade_comercial")
         _validate_positive_finite(item.fator_conversao, f"itens[{idx}].fator_conversao")
-        _validate_non_negative_finite(item.valor_unitario, f"itens[{idx}].valor_unitario")
-        _validate_non_negative_finite(item.valor_total, f"itens[{idx}].valor_total")
+        if item.numero_item in seen_req_items:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Item numero_item={item.numero_item} duplicado na requisição."
+            )
+        seen_req_items.add(item.numero_item)
 
-    fornecedor_cnpj_clean = _clean_digits(req.fornecedor_cnpj)
-    produtos_atualizados: List[ProdutoAtualizadoInfo] = []
-    vinculos_cache: Dict[Tuple[str, str], ProdutoVinculoXML] = {}
+    # Pré-seção (sem locks de escrita): valida preview, recupera XML do staging e reconcilia
+    preview = db.query(NfePreview).filter(
+        NfePreview.id == req.preview_id,
+        NfePreview.empresa_id == empresa.id,
+    ).first()
+    if not preview:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Preview de NF-e não encontrado."
+        )
+    if preview.status == "CONSUMIDO":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Este preview de NF-e já foi utilizado em uma importação."
+        )
+
+    now_utc = datetime.utcnow()
+    if preview.status == "EXPIRADO" or preview.expires_at <= now_utc:
+        preview.status = "EXPIRADO"
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Preview de NF-e expirado. Reenvie o arquivo XML."
+        )
+
+    if not hmac.compare_digest(req.xml_sha256.lower(), preview.xml_sha256.lower()):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Hash do XML divergente do preview original. Reenvie o arquivo XML."
+        )
 
     try:
-        # 2. Registra o cabeçalho no histórico de importações dentro de transação única
+        xml_bytes = storage_service.get_nfe_staging_xml_bytes(empresa.id, preview.storage_path)
+    except NfeStorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc)
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Caminho de staging inválido para este preview."
+        )
+
+    if not xml_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O XML deste preview não está mais disponível no armazenamento. Reenvie o arquivo XML."
+        )
+
+    server_sha256 = hashlib.sha256(xml_bytes).hexdigest()
+    if not hmac.compare_digest(server_sha256, preview.xml_sha256.lower()) or not hmac.compare_digest(
+        server_sha256, req.xml_sha256.lower()
+    ):
+        logger.warning(
+            f"[NFE IMPORT] Divergência de SHA-256 no staging para preview '{preview.id}' empresa {empresa.id}."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Integridade do XML violada no staging. Reenvie o arquivo XML."
+        )
+
+    validate_magic_bytes_xml(xml_bytes)
+    try:
+        parsed = parse_nfe_xml(xml_bytes)
+    except NfeParserError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc)
+        )
+
+    try:
+        chave_acesso = validate_nfe_chave_acesso(parsed["chave_acesso"].strip())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chave de acesso NF-e inválida no XML. Deve conter exatamente 44 dígitos numéricos."
+        )
+
+    if chave_acesso != preview.chave_acesso:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Chave de acesso do XML diverge do preview registrado."
+        )
+
+    xml_items_by_nitem = {it["numero_item"]: it for it in parsed["itens"]}
+    if len(req.itens) != len(xml_items_by_nitem) or seen_req_items != set(xml_items_by_nitem.keys()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Conjunto de itens (numero_item) informado não corresponde exatamente aos itens do XML."
+        )
+
+    # Pré-cálculo determinístico em Decimal antes de adquirir row-locks
+    computed_items: List[Tuple[object, dict, Decimal, Decimal]] = []
+    for item in req.itens:
+        xml_item = xml_items_by_nitem[item.numero_item]
+        fator_dec = Decimal(str(item.fator_conversao))
+        qtd_com_dec = xml_item["quantidade_comercial_decimal"]
+        v_un_dec = xml_item["valor_unitario_decimal"]
+
+        qtd_entrada_dec = (qtd_com_dec * fator_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if qtd_entrada_dec <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Quantidade de entrada calculada para o item {item.numero_item} deve ser maior que zero."
+            )
+        custo_unit_dec = (v_un_dec / fator_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        computed_items.append((item, xml_item, qtd_entrada_dec, custo_unit_dec))
+
+    fornecedor_data = parsed["fornecedor"]
+    fornecedor_cnpj_clean = _clean_digits(fornecedor_data.get("cnpj", ""))
+    fornecedor_nome_xml = (fornecedor_data.get("nome") or "").strip()
+    fornecedor_uf_xml = (fornecedor_data.get("uf") or "").strip().upper() or None
+    numero_nota_xml = (parsed.get("numero_nota") or "").strip()
+    serie_xml = (parsed.get("serie") or "").strip() or "1"
+    data_emissao_xml = parsed.get("data_emissao")
+    valor_total_nota = float(parsed["valor_total_decimal"])
+
+    produtos_atualizados: List[ProdutoAtualizadoInfo] = []
+    vinculos_cache: Dict[Tuple[str, str], ProdutoVinculoXML] = {}
+    definitive_archived = False
+
+    try:
+        bind = db.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+
+        # Lock 1: trava o NfePreview para impedir reuso concorrente do mesmo preview_id
+        preview_query = db.query(NfePreview).filter(
+            NfePreview.id == req.preview_id,
+            NfePreview.empresa_id == empresa.id,
+        )
+        if is_pg:
+            preview_query = preview_query.with_for_update()
+        preview_locked = preview_query.first()
+        if not preview_locked:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Preview de NF-e não encontrado."
+            )
+        if preview_locked.status == "CONSUMIDO":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Este preview de NF-e já foi utilizado em uma importação."
+            )
+        if preview_locked.status == "EXPIRADO" or preview_locked.expires_at <= datetime.utcnow():
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Preview de NF-e expirado. Reenvie o arquivo XML."
+            )
+
+        # Pré-check de duplicidade da NF-e na empresa (complementado por uq_empresa_nfe_chave)
+        nota_existente = db.query(NfeImportada).filter(
+            NfeImportada.empresa_id == empresa.id,
+            NfeImportada.chave_acesso == chave_acesso,
+        ).first()
+        if nota_existente:
+            data_formatada = nota_existente.data_importacao.strftime("%d/%m/%Y às %H:%M")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Esta NF-e (Chave: {chave_acesso}) já foi importada anteriormente para sua empresa em {data_formatada}. Não é permitido importar a mesma nota em duplicidade."
+            )
+
+        # Cabeçalho 100% derivado do XML validado no servidor
         nfe_db = NfeImportada(
             empresa_id=empresa.id,
             chave_acesso=chave_acesso,
-            numero_nota=req.numero_nota.strip(),
-            serie=req.serie.strip() if req.serie else "1",
-            data_emissao=req.data_emissao,
+            numero_nota=numero_nota_xml,
+            serie=serie_xml,
+            data_emissao=data_emissao_xml,
             valor_total=valor_total_nota,
             fornecedor_cnpj=fornecedor_cnpj_clean,
-            fornecedor_nome=req.fornecedor_nome.strip(),
-            fornecedor_uf=req.fornecedor_uf.strip().upper() if req.fornecedor_uf else None,
-            total_itens=len(req.itens),
+            fornecedor_nome=fornecedor_nome_xml,
+            fornecedor_uf=fornecedor_uf_xml,
+            total_itens=len(computed_items),
             usuario_id=current_user.id,
             data_importacao=datetime.utcnow(),
             observacao=req.observacao,
+            xml_sha256=server_sha256,
         )
         db.add(nfe_db)
         db.flush()
 
-        # 3. Coleta produto_ids únicos em ordem determinística para lock anti-deadlock
-        produto_ids_ordenados = sorted({item.produto_id for item in req.itens})
+        # Lock 2: Produto ids únicos em ordem determinística (ORDER BY id ASC)
+        produto_ids_ordenados = sorted({item.produto_id for item, _, _, _ in computed_items})
         produtos_query = (
             db.query(Produto)
             .filter(
@@ -409,13 +630,12 @@ def importar_nfe(
             )
             .order_by(Produto.id.asc())
         )
-        bind = db.get_bind()
-        if bind is not None and bind.dialect.name == "postgresql":
+        if is_pg:
             produtos_query = produtos_query.with_for_update()
 
         produtos_map = {p.id: p for p in produtos_query.all()}
 
-        for item in req.itens:
+        for item, xml_item, qtd_entrada_dec, custo_unit_dec in computed_items:
             produto = produtos_map.get(item.produto_id)
             if not produto:
                 raise HTTPException(
@@ -434,20 +654,21 @@ def importar_nfe(
                 )
 
             fator = float(item.fator_conversao)
-            qtd_comercial = float(item.quantidade_comercial)
-            v_unitario = float(item.valor_unitario)
-            v_total_item = float(item.valor_total)
+            qtd_comercial = float(xml_item["quantidade_comercial_decimal"])
+            v_unitario = float(xml_item["valor_unitario_decimal"])
+            v_total_item = float(xml_item["valor_total_decimal"])
+            qtd_entrada = float(qtd_entrada_dec)
+            custo_unit = float(custo_unit_dec)
+            c_prod = xml_item["codigo_fornecedor"].strip()
+            desc_forn = xml_item["descricao_fornecedor"]
+            unid_com = xml_item["unidade_comercial"] or "UN"
 
-            qtd_entrada = round(qtd_comercial * fator, 4)
-            custo_unit = round(v_unitario / fator, 4)
-
-            # 4. Registra item no histórico da NF-e
             item_db = ItemNfeImportada(
                 nfe_importada_id=nfe_db.id,
                 produto_id=produto.id,
-                codigo_fornecedor=item.codigo_fornecedor.strip(),
-                descricao_fornecedor=item.descricao_fornecedor,
-                unidade_comercial=item.unidade_comercial or "UN",
+                codigo_fornecedor=c_prod,
+                descricao_fornecedor=desc_forn,
+                unidade_comercial=unid_com,
                 quantidade_comercial=qtd_comercial,
                 fator_conversao=fator,
                 quantidade_entrada=qtd_entrada,
@@ -457,7 +678,6 @@ def importar_nfe(
             )
             db.add(item_db)
 
-            # 5. Atualiza saldo e custo de forma atômica no banco (sem lost update)
             custo_anterior = float(produto.custo_unitario or 0.0)
             update_values = {
                 Produto.quantidade_estoque: func.coalesce(Produto.quantidade_estoque, 0.0) + qtd_entrada
@@ -479,10 +699,9 @@ def importar_nfe(
             qtd_nova = round(float(produto.quantidade_estoque or 0.0), 4)
             qtd_anterior = round(qtd_nova - qtd_entrada, 4)
 
-            # 6. Registra movimentação de estoque
             obs_mov = (
-                f"NF-e: {req.numero_nota} Série: {req.serie or '1'} | "
-                f"Fornecedor: {req.fornecedor_nome} (CNPJ: {req.fornecedor_cnpj}) | "
+                f"NF-e: {numero_nota_xml} Série: {serie_xml} | "
+                f"Fornecedor: {fornecedor_nome_xml} (CNPJ: {fornecedor_cnpj_clean}) | "
                 f"Chave: {chave_acesso}"
             )
             mov = MovimentacaoEstoque(
@@ -497,9 +716,7 @@ def importar_nfe(
             )
             db.add(mov)
 
-            # 7. Atualiza vínculo De-Para com cache/deduplicação na própria importação
             if item.atualizar_vinculo:
-                c_prod = item.codigo_fornecedor.strip()
                 vinculo_key = (fornecedor_cnpj_clean, c_prod)
                 vinculo = vinculos_cache.get(vinculo_key)
                 if vinculo is None:
@@ -512,17 +729,17 @@ def importar_nfe(
                 if vinculo:
                     vinculo.produto_id = produto.id
                     vinculo.fator_conversao = fator
-                    vinculo.fornecedor_nome = req.fornecedor_nome
-                    if item.descricao_fornecedor:
-                        vinculo.descricao_fornecedor = item.descricao_fornecedor
+                    vinculo.fornecedor_nome = fornecedor_nome_xml
+                    if desc_forn:
+                        vinculo.descricao_fornecedor = desc_forn
                     vinculo.updated_at = datetime.utcnow()
                 else:
                     vinculo = ProdutoVinculoXML(
                         empresa_id=empresa.id,
                         fornecedor_cnpj=fornecedor_cnpj_clean,
-                        fornecedor_nome=req.fornecedor_nome,
+                        fornecedor_nome=fornecedor_nome_xml,
                         codigo_fornecedor=c_prod,
-                        descricao_fornecedor=item.descricao_fornecedor,
+                        descricao_fornecedor=desc_forn,
                         produto_id=produto.id,
                         fator_conversao=fator,
                         created_at=datetime.utcnow(),
@@ -544,24 +761,70 @@ def importar_nfe(
                 )
             )
 
+        preview_locked.status = "CONSUMIDO"
+        preview_locked.consumed_at = datetime.utcnow()
+        preview_locked.nfe_importada_id = nfe_db.id
+        db.flush()
+
+        # Promove o XML definitivo de forma idempotente (IfNoneMatch='*') antes do commit
+        try:
+            storage_service.archive_nfe_xml_idempotent(
+                empresa_id=empresa.id,
+                chave_acesso=chave_acesso,
+                xml_bytes=xml_bytes,
+                expected_sha256=server_sha256,
+            )
+            definitive_archived = True
+        except NfeDefinitiveXmlConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc)
+            )
+        except NfeStorageUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc)
+            )
+
         db.commit()
         db.refresh(nfe_db)
     except HTTPException:
         db.rollback()
+        if definitive_archived:
+            logger.warning(
+                "event=nfe_definitive_xml_potential_orphan empresa_id=%s chave_acesso=%s xml_sha256=%s preview_id=%s",
+                empresa.id, chave_acesso, server_sha256, req.preview_id,
+            )
         raise
     except IntegrityError as exc:
         db.rollback()
+        if definitive_archived:
+            logger.warning(
+                "event=nfe_definitive_xml_potential_orphan empresa_id=%s chave_acesso=%s xml_sha256=%s preview_id=%s",
+                empresa.id, chave_acesso, server_sha256, req.preview_id,
+            )
         _raise_nfe_integrity_conflict(exc)
     except Exception:
         db.rollback()
+        if definitive_archived:
+            logger.warning(
+                "event=nfe_definitive_xml_potential_orphan empresa_id=%s chave_acesso=%s xml_sha256=%s preview_id=%s",
+                empresa.id, chave_acesso, server_sha256, req.preview_id,
+            )
         raise
+
+    # Limpeza best-effort do staging após commit confirmado
+    try:
+        storage_service.delete_nfe_staging_xml(empresa.id, preview.storage_path)
+    except Exception as exc:
+        logger.warning(f"[NFE IMPORT] Falha best-effort ao limpar staging '{preview.storage_path}': {exc}")
 
     return NfeImportarResultadoResponse(
         sucesso=True,
-        mensagem=f"NF-e {req.numero_nota} importada com sucesso! {len(produtos_atualizados)} produto(s) atualizado(s) no estoque.",
+        mensagem=f"NF-e {numero_nota_xml} importada com sucesso! {len(produtos_atualizados)} produto(s) atualizado(s) no estoque.",
         nfe_id=nfe_db.id,
         chave_acesso=chave_acesso,
-        numero_nota=req.numero_nota,
+        numero_nota=numero_nota_xml,
         total_itens_processados=len(produtos_atualizados),
         produtos_atualizados=produtos_atualizados,
     )

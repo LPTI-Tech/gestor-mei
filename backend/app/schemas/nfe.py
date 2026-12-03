@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
@@ -31,6 +31,9 @@ class ItemNfePreview(BaseModel):
 
 
 class NfePreviewResponse(BaseModel):
+    preview_id: Optional[str] = None
+    xml_sha256: Optional[str] = None
+    preview_expires_at: Optional[datetime] = None
     chave_acesso: str
     numero_nota: str
     serie: str
@@ -80,27 +83,20 @@ class ProdutoVinculoResponse(BaseModel):
 # ==========================================
 
 class ItemNfeImportarRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    numero_item: int = Field(..., ge=1)
     produto_id: int
-    codigo_fornecedor: str
-    descricao_fornecedor: Optional[str] = None
-    unidade_comercial: Optional[str] = "UN"
-    quantidade_comercial: float = Field(..., gt=0, allow_inf_nan=False)
     fator_conversao: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    valor_unitario: float = Field(..., ge=0, allow_inf_nan=False)
-    valor_total: float = Field(..., ge=0, allow_inf_nan=False)
     atualizar_custo: Optional[bool] = True
     atualizar_vinculo: Optional[bool] = True
 
 
 class NfeImportarRequest(BaseModel):
-    chave_acesso: str
-    numero_nota: str
-    serie: Optional[str] = "1"
-    data_emissao: Optional[str] = None
-    valor_total: float = Field(..., ge=0, allow_inf_nan=False)
-    fornecedor_cnpj: str
-    fornecedor_nome: str
-    fornecedor_uf: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+
+    preview_id: str = Field(..., min_length=8, max_length=64)
+    xml_sha256: str = Field(..., pattern=r"^[0-9a-fA-F]{64}$")
     itens: List[ItemNfeImportarRequest]
     observacao: Optional[str] = None
 

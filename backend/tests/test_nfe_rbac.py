@@ -210,11 +210,9 @@ def test_1_operator_bloqueado_em_todas_as_8_rotas(nfe_rbac_context):
     res2 = client.post(
         "/api/nfe/importar",
         json={
-            "chave_acesso": "35261012345678000190550010000001231000001234",
-            "numero_nota": "123",
-            "serie": "1",
-            "valor_total": 10.0,
-            "itens": []
+            "preview_id": "00000000-0000-0000-0000-000000000000",
+            "xml_sha256": "0" * 64,
+            "itens": [{"numero_item": 1, "produto_id": 1, "fator_conversao": 1.0}]
         },
         headers=headers
     )

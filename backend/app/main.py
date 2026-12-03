@@ -23,6 +23,8 @@ from app.migrate_rbac04 import run_migration as run_migration_rbac04
 from app.migrate_suporte import run_migration as run_migration_suporte
 from app.migrate_pin_desconto import run_migration as run_migration_pin_desconto
 from app.migrate_sec01_password_change import run_migration as run_migration_sec01
+from app.migrate_nfe_reconciliation import run_migration as run_migration_nfe_reconciliation
+from app.services.storage_service import storage_service
 
 # Import routers
 from app.routers import (
@@ -118,6 +120,7 @@ def on_startup():
     run_migration_rbac04()
     run_migration_suporte()
     run_migration_pin_desconto()
+    run_migration_nfe_reconciliation()
 
     if not settings.is_production and settings.should_seed:
         seed_database()
@@ -166,11 +169,14 @@ def root():
 
 @app.get("/api/health")
 def health_check(db: Session = Depends(get_db)):
+    storage_status, nfe_storage_ready = storage_service.get_nfe_storage_health()
     try:
         db.execute(text("SELECT 1"))
         return {
             "status": "ok",
             "database": "connected",
+            "storage": storage_status,
+            "nfe_storage_ready": nfe_storage_ready,
             "app": settings.PROJECT_NAME,
             "version": settings.VERSION
         }
@@ -178,5 +184,7 @@ def health_check(db: Session = Depends(get_db)):
         return {
             "status": "error",
             "database": "disconnected",
-            "detail": str(e)
+            "storage": storage_status,
+            "nfe_storage_ready": nfe_storage_ready,
+            "detail": "Database unavailable" if settings.is_production else str(e)
         }

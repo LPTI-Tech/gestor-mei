@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, UniqueConstraint, Text
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, UniqueConstraint, Text, Index
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.database import Base
@@ -50,6 +50,7 @@ class NfeImportada(Base):
     anexo_url = Column(String(255), nullable=True)                  # Caminho do comprovante anexado
     anexo_nome = Column(String(255), nullable=True)                 # Nome original do arquivo
     anexo_tipo = Column(String(50), nullable=True)                  # PDF, JPG, PNG, WEBP
+    xml_sha256 = Column(String(64), nullable=True)                  # SHA-256 dos bytes originais do XML NF-e
 
     empresa = relationship("Empresa")
     usuario = relationship("User")
@@ -78,3 +79,29 @@ class ItemNfeImportada(Base):
 
     nfe_importada = relationship("NfeImportada", back_populates="itens")
     produto = relationship("Produto")
+
+
+class NfePreview(Base):
+    __tablename__ = "nfe_previews"
+
+    id = Column(String(36), primary_key=True, index=True)
+    empresa_id = Column(Integer, ForeignKey("empresas.id"), nullable=False, index=True)
+    usuario_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    chave_acesso = Column(String(44), nullable=False, index=True)
+    xml_sha256 = Column(String(64), nullable=False)
+    storage_path = Column(String(255), nullable=False)
+    total_itens = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default="PENDENTE")  # PENDENTE, CONSUMIDO, EXPIRADO
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    consumed_at = Column(DateTime, nullable=True)
+    nfe_importada_id = Column(Integer, ForeignKey("nfe_importadas.id"), nullable=True)
+
+    empresa = relationship("Empresa")
+    usuario = relationship("User")
+    nfe_importada = relationship("NfeImportada")
+
+    __table_args__ = (
+        Index("ix_nfe_previews_emp_status_exp", "empresa_id", "status", "expires_at"),
+        Index("ix_nfe_previews_emp_chave", "empresa_id", "chave_acesso"),
+    )

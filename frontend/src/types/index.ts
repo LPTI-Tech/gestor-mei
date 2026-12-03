@@ -692,6 +692,9 @@ export interface ItemNfePreview {
 }
 
 export interface NfePreviewResponse {
+  preview_id?: string | null;
+  xml_sha256?: string | null;
+  preview_expires_at?: string | null;
   chave_acesso: string;
   numero_nota: string;
   serie: string;
@@ -709,27 +712,16 @@ export interface NfePreviewResponse {
 }
 
 export interface ItemNfeImportarRequest {
+  numero_item: number;
   produto_id: number;
-  codigo_fornecedor: string;
-  descricao_fornecedor?: string | null;
-  unidade_comercial?: string;
-  quantidade_comercial: number;
   fator_conversao: number;
-  valor_unitario: number;
-  valor_total: number;
   atualizar_custo: boolean;
   atualizar_vinculo: boolean;
 }
 
 export interface NfeImportarRequest {
-  chave_acesso: string;
-  numero_nota: string;
-  serie?: string;
-  data_emissao?: string | null;
-  valor_total: number;
-  fornecedor_cnpj: string;
-  fornecedor_nome: string;
-  fornecedor_uf?: string | null;
+  preview_id: string;
+  xml_sha256: string;
   itens: ItemNfeImportarRequest[];
   observacao?: string | null;
 }
