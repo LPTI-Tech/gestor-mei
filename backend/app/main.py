@@ -103,6 +103,7 @@ def on_startup():
     settings.validate_production_security()
 
     Base.metadata.create_all(bind=engine)
+    run_migration_nfe_reconciliation()
     run_migration_sec01()
     run_migration_sprint4()
     run_migration_sprint5()
@@ -120,7 +121,6 @@ def on_startup():
     run_migration_rbac04()
     run_migration_suporte()
     run_migration_pin_desconto()
-    run_migration_nfe_reconciliation()
 
     if not settings.is_production and settings.should_seed:
         seed_database()
