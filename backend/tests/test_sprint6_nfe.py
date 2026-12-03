@@ -75,13 +75,80 @@ SAMPLE_NFE_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 @pytest.fixture(scope="session")
 def auth_headers():
-    response = client.post("/api/auth/login", json={
-        "email": "admin@gestormei.com.br",
-        "password": "admin123"
-    })
+    import uuid
+    from app.database import SessionLocal
+    from app.models.user import User, UserRole
+    from app.models.empresa import Empresa
+    from app.models.produto import Produto
+    from app.security import hash_password
+    from tests.conftest import assert_isolated_test_database
+
+    assert_isolated_test_database()
+
+    uid = uuid.uuid4().hex[:10]
+    cnpj_sprint6 = f"{uuid.uuid4().int % 10**14:014d}"
+    cpf_sprint6 = f"{uuid.uuid4().int % 10**11:011d}"
+    admin_email = f"sprint6_admin_{uid}@example.com"
+    admin_pass = "SenhaTesteSprint6!123"
+
+    db = SessionLocal()
+    try:
+        empresa = Empresa(
+            nome_empresarial=f"EMPRESA SPRINT6 TESTE {uid} LTDA MEI",
+            nome_fantasia=f"Empresa Sprint6 Teste {uid}",
+            cnpj=cnpj_sprint6,
+            cpf_proprietario=cpf_sprint6,
+            email=f"sprint6_{uid}@example.com",
+            ativo=True,
+        )
+        db.add(empresa)
+        db.commit()
+        db.refresh(empresa)
+
+        admin_u = User(
+            empresa_id=empresa.id,
+            nome="Administrador Teste",
+            email=admin_email,
+            hashed_password=hash_password(admin_pass),
+            role=UserRole.ADMIN,
+            must_change_password=False,
+            ativo=True,
+        )
+        db.add(admin_u)
+        db.commit()
+
+        p1 = Produto(
+            empresa_id=empresa.id,
+            nome="COCA COLA LATA 350ML",
+            preco_venda=5.0,
+            custo_unitario=3.0,
+            quantidade_estoque=10.0,
+            ativo=True,
+        )
+        p2 = Produto(
+            empresa_id=empresa.id,
+            nome="BISCOITO WAFER CHOCOLATE 140G",
+            preco_venda=4.0,
+            custo_unitario=2.0,
+            quantidade_estoque=10.0,
+            ativo=True,
+        )
+        db.add_all([p1, p2])
+        db.commit()
+        empresa_id_criada = empresa.id
+    finally:
+        db.close()
+
+    response = client.post(
+        "/api/auth/login",
+        json={"email": admin_email, "password": admin_pass},
+    )
     assert response.status_code == 200, f"Login failed: {response.text}"
     token = response.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Empresa-ID": str(empresa_id_criada),
+    }
 
 
 def test_1_nfe_parser_sucesso():
@@ -228,12 +295,20 @@ def test_5_importar_nfe_sucesso(auth_headers):
 
     chave_teste = "35261012345678000190550010000001231000001234"
 
-    # Limpeza prévia para garantir idempotência do teste
+    # Limpeza prévia filtrada estritamente pela empresa isolada do teste
     from app.database import SessionLocal
     from app.models.nfe import NfeImportada
+    empresa_id_teste = int(auth_headers["X-Empresa-ID"])
     db = SessionLocal()
     try:
-        previas = db.query(NfeImportada).filter(NfeImportada.chave_acesso == chave_teste).all()
+        previas = (
+            db.query(NfeImportada)
+            .filter(
+                NfeImportada.empresa_id == empresa_id_teste,
+                NfeImportada.chave_acesso == chave_teste,
+            )
+            .all()
+        )
         for p in previas:
             db.delete(p)
         db.commit()
