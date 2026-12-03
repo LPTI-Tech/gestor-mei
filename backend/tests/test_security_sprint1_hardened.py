@@ -71,17 +71,33 @@ def test_cors_development_includes_localhost_and_official():
     origins = _parse_cors_origins(None, is_dev=True)
     assert "http://localhost:5173" in origins
     assert "http://127.0.0.1:5173" in origins
-    assert "https://gestormei.com.br" in origins
+    assert "https://gestor-mei-beta.vercel.app" in origins
+    assert "https://gestor-mei.vercel.app" not in origins
+    assert "https://gestormei.com.br" not in origins
+    assert "https://www.gestormei.com.br" not in origins
     assert "*" not in origins
+
+
+def test_cors_official_prod_origins_excludes_third_party_domains():
+    third_party_domains = {
+        "https://gestor-mei.vercel.app",
+        "https://gestormei.com.br",
+        "https://www.gestormei.com.br",
+    }
+    assert OFFICIAL_PROD_ORIGINS == ["https://gestor-mei-beta.vercel.app"]
+    assert third_party_domains.isdisjoint(set(OFFICIAL_PROD_ORIGINS))
+
+    prod_fallback = _parse_cors_origins(None, is_dev=False)
+    assert prod_fallback == ["https://gestor-mei-beta.vercel.app"]
+    assert third_party_domains.isdisjoint(set(prod_fallback))
 
 
 def test_cors_production_removes_wildcard():
     # Tenta injetar wildcard via env var em produção
-    raw_insecure = '["https://gestormei.com.br", "*", "https://gestor-mei.vercel.app"]'
+    raw_insecure = '["https://gestor-mei-beta.vercel.app", "*"]'
     origins = _parse_cors_origins(raw_insecure, is_dev=False)
     assert "*" not in origins
-    assert "https://gestormei.com.br" in origins
-    assert "https://gestor-mei.vercel.app" in origins
+    assert "https://gestor-mei-beta.vercel.app" in origins
 
 
 def test_cors_production_fallback_when_only_wildcard():
@@ -89,7 +105,11 @@ def test_cors_production_fallback_when_only_wildcard():
     raw_insecure = '["*"]'
     origins = _parse_cors_origins(raw_insecure, is_dev=False)
     assert "*" not in origins
+    assert origins == ["https://gestor-mei-beta.vercel.app"]
     assert set(OFFICIAL_PROD_ORIGINS).issubset(set(origins))
+    assert "https://gestor-mei.vercel.app" not in origins
+    assert "https://gestormei.com.br" not in origins
+    assert "https://www.gestormei.com.br" not in origins
 
 
 def test_cors_production_validation_blocks_injected_wildcard():
@@ -98,7 +118,7 @@ def test_cors_production_validation_blocks_injected_wildcard():
         SECRET_KEY="d8a1c9e3f7b2a5d4e6c8b0a1f3e5d7c9b1a3f5e7d9c1b3a5f7e9d1c3b5a7f9e1",
     )
     # Força a lista interna a conter '*' para simular adulteração
-    settings.CORS_ORIGINS = ["https://gestormei.com.br", "*"]
+    settings.CORS_ORIGINS = ["https://gestor-mei-beta.vercel.app", "*"]
     with pytest.raises(RuntimeError, match="terminantemente proibida"):
         settings.validate_production_security()
 
