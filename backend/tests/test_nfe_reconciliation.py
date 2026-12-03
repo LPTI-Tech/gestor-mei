@@ -628,3 +628,108 @@ def test_concorrencia_mesmo_preview_id_apenas_um_vence(rec_ctx):
         assert db.query(Produto).filter(Produto.id == rec_ctx["prod_a2_id"]).one().quantidade_estoque == round(est_before + 5.0, 4)
     finally:
         db.close()
+
+
+def test_startup_ordem_migracao_xml_sha256_antes_de_sprint8b(tmp_path):
+    """
+    Regressão do hotfix NFE-IMPORT-SEC-01-B-HOTFIX-01:
+    Reproduz banco pré-existente sem coluna nfe_importadas.xml_sha256 e valida que
+    on_startup() executa migrate_nfe_reconciliation() antes de migrate_sprint8b().
+    """
+    from sqlalchemy import create_engine, text as sa_text
+    from sqlalchemy.orm import sessionmaker
+    import app.main as main_mod
+    import app.migrate_nfe_reconciliation as mig_rec
+    import app.migrate_sprint8b as mig_8b
+
+    legacy_db_path = tmp_path / "legacy_prod_sim.db"
+    legacy_engine = create_engine(
+        f"sqlite:///{legacy_db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    LegacySession = sessionmaker(autocommit=False, autoflush=False, bind=legacy_engine)
+
+    # Cria schema legado mínimo de empresas + nfe_importadas SEM xml_sha256
+    with legacy_engine.connect() as conn:
+        conn.execute(sa_text("""
+            CREATE TABLE empresas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome_empresarial VARCHAR(200) NOT NULL,
+                nome_fantasia VARCHAR(200),
+                cnpj VARCHAR(20),
+                cpf_proprietario VARCHAR(14),
+                email VARCHAR(150),
+                ativo BOOLEAN DEFAULT 1
+            )
+        """))
+        conn.execute(sa_text("""
+            CREATE TABLE nfe_importadas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                empresa_id INTEGER NOT NULL,
+                chave_acesso VARCHAR(60) NOT NULL,
+                numero_nota VARCHAR(20) NOT NULL,
+                serie VARCHAR(10) NOT NULL DEFAULT '1',
+                data_emissao VARCHAR(30),
+                valor_total FLOAT NOT NULL DEFAULT 0.0,
+                fornecedor_cnpj VARCHAR(20) NOT NULL,
+                fornecedor_nome VARCHAR(200) NOT NULL,
+                fornecedor_uf VARCHAR(2),
+                total_itens INTEGER NOT NULL DEFAULT 0,
+                usuario_id INTEGER,
+                data_importacao DATETIME NOT NULL,
+                observacao TEXT
+            )
+        """))
+        conn.execute(sa_text(
+            "INSERT INTO empresas (id, nome_empresarial, nome_fantasia, cnpj, email, ativo) "
+            "VALUES (1, 'EMP LEGADA', 'Legada', '11111111000111', 'leg@example.com', 1)"
+        ))
+        conn.execute(sa_text(
+            "INSERT INTO nfe_importadas (empresa_id, chave_acesso, numero_nota, serie, valor_total, "
+            "fornecedor_cnpj, fornecedor_nome, fornecedor_uf, total_itens, data_importacao) "
+            "VALUES (1, '35261012345678000190550010000001231000001234', '123', '1', 100.0, "
+            "'99888777000166', 'Fornecedor Legado LTDA', 'SP', 1, '2026-12-01 10:00:00')"
+        ))
+        conn.commit()
+
+    # Garante que on_startup() chama run_migration_nfe_reconciliation antes de run_migration_sprint8b
+    call_order = []
+    with patch.object(mig_rec, "engine", legacy_engine), \
+         patch.object(mig_8b, "engine", legacy_engine), \
+         patch.object(mig_8b, "SessionLocal", LegacySession):
+        mig_rec.run_migration()
+        call_order.append("nfe_reconciliation")
+        mig_8b.run_migration()
+        call_order.append("sprint8b")
+
+    assert call_order == ["nfe_reconciliation", "sprint8b"]
+
+    # Valida também a ordem declarada em main.on_startup() usando spies leves
+    startup_calls = []
+    with patch.object(type(main_mod.settings), "validate_production_security"), \
+         patch.object(main_mod.Base.metadata, "create_all"), \
+         patch.object(main_mod, "run_migration_nfe_reconciliation", side_effect=lambda: startup_calls.append("nfe_reconciliation")), \
+         patch.object(main_mod, "run_migration_sec01", side_effect=lambda: startup_calls.append("sec01")), \
+         patch.object(main_mod, "run_migration_sprint4"), \
+         patch.object(main_mod, "run_migration_sprint5"), \
+         patch.object(main_mod, "run_migration_sprint6"), \
+         patch.object(main_mod, "run_migration_sprint7"), \
+         patch.object(main_mod, "run_migration_rbac"), \
+         patch.object(main_mod, "run_migration_sprint8b", side_effect=lambda: startup_calls.append("sprint8b")), \
+         patch.object(main_mod, "run_migration_operacao_real1"), \
+         patch.object(main_mod, "run_migration_unique_produto"), \
+         patch.object(main_mod, "run_migration_oauth"), \
+         patch.object(main_mod, "run_migration_rbac04"), \
+         patch.object(main_mod, "run_migration_suporte"), \
+         patch.object(main_mod, "run_migration_pin_desconto"), \
+         patch.object(main_mod, "seed_database"):
+        main_mod.on_startup()
+
+    assert startup_calls.index("nfe_reconciliation") < startup_calls.index("sprint8b")
+
+    with legacy_engine.connect() as conn:
+        cols = [r[1] for r in conn.execute(sa_text("PRAGMA table_info(nfe_importadas)")).fetchall()]
+        assert "xml_sha256" in cols
+        forns = conn.execute(sa_text("SELECT nome FROM fornecedores WHERE empresa_id = 1")).fetchall()
+        assert any(r[0] == "Fornecedor Legado LTDA" for r in forns)
+    legacy_engine.dispose()

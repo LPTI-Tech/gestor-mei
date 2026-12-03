@@ -97,6 +97,7 @@ def assert_isolated_test_database() -> None:
 def run_setup_database_for_tests() -> None:
     assert_isolated_test_database()
     Base.metadata.create_all(bind=engine)
+    run_migration_nfe_reconciliation()
     run_migration_sprint4()
     run_migration_sprint5()
     run_migration_sprint6()
@@ -104,7 +105,6 @@ def run_setup_database_for_tests() -> None:
     run_migration_rbac()
     run_migration_sprint8b()
     run_migration_rbac04()
-    run_migration_nfe_reconciliation()
     seed_database()
 
 
