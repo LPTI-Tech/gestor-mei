@@ -79,7 +79,20 @@ def parse_nfe_xml(xml_content: str | bytes) -> Dict[str, Any]:
     det_list = inf_nfe.findall(".//det")
 
     for idx, det in enumerate(det_list, start=1):
-        num_item = int(det.attrib.get("nItem", str(idx)))
+        raw_n_item = det.attrib.get("nItem")
+        if raw_n_item is None or str(raw_n_item).strip() == "":
+            num_item = idx
+        else:
+            try:
+                num_item = int(str(raw_n_item).strip())
+            except ValueError:
+                raise NfeParserError(
+                    f"Atributo 'nItem' inválido no item #{idx} da NF-e: '{raw_n_item}'. Esperado número inteiro positivo."
+                )
+            if num_item <= 0:
+                raise NfeParserError(
+                    f"Atributo 'nItem' deve ser inteiro positivo no item #{idx} da NF-e: '{raw_n_item}'."
+                )
         prod = det.find("prod")
         if prod is None:
             continue

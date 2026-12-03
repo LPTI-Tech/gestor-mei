@@ -63,13 +63,28 @@ def validate_magic_bytes_comprovante(content: bytes, ext: str) -> None:
 def validate_magic_bytes_xml(content: bytes) -> None:
     """
     Valida a integridade do XML de NF-e, verificando:
-    1. Assinatura/Magic bytes de abertura (<?xml ou <);
-    2. Bloqueio estrito de expansão de entidades DTD externas (prevenção contra XML Bomb / Billion Laughs / XXE).
+    1. Teto de tamanho e ausência de bytes nulos;
+    2. Assinatura/Magic bytes de abertura (<?xml ou <);
+    3. Bloqueio estrito de declarações DTD / entidades externas em todo o buffer
+       (prevenção contra XML Bomb / Billion Laughs / XXE).
     """
+    if len(content) > MAX_XML_SIZE_BYTES:
+        max_mb = MAX_XML_SIZE_BYTES // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Tamanho do arquivo excede o limite máximo permitido de {max_mb} MB."
+        )
+
     if len(content) < 3:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Arquivo XML vazio ou corrompido."
+        )
+
+    if b"\x00" in content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Arquivo XML contém bytes nulos inválidos."
         )
 
     # Remove BOM e espaços iniciais
@@ -80,9 +95,9 @@ def validate_magic_bytes_xml(content: bytes) -> None:
             detail="O arquivo não possui formato de documento XML válido."
         )
 
-    # Detecção preventiva de ataques XXE / XML Bomb (<!ENTITY ou <!DOCTYPE maliciosos)
-    lower_sample = trimmed[:2048].lower()
-    if b"<!entity" in lower_sample or b"system" in lower_sample and b"<!doctype" in lower_sample:
+    # Detecção preventiva de ataques XXE / XML Bomb em todo o buffer (<!ENTITY ou <!DOCTYPE)
+    lower_content = trimmed.lower()
+    if b"<!entity" in lower_content or b"<!doctype" in lower_content:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="XML rejeitado: definições de entidades DTD externas não são permitidas por motivos de segurança."

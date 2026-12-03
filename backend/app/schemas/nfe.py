@@ -54,7 +54,7 @@ class ProdutoVinculoCreate(BaseModel):
     descricao_fornecedor: Optional[str] = None
     ean_fornecedor: Optional[str] = None
     produto_id: int
-    fator_conversao: Optional[float] = 1.0
+    fator_conversao: float = Field(default=1.0, gt=0, allow_inf_nan=False)
 
 
 class ProdutoVinculoResponse(BaseModel):
@@ -84,10 +84,10 @@ class ItemNfeImportarRequest(BaseModel):
     codigo_fornecedor: str
     descricao_fornecedor: Optional[str] = None
     unidade_comercial: Optional[str] = "UN"
-    quantidade_comercial: float
-    fator_conversao: Optional[float] = 1.0
-    valor_unitario: float
-    valor_total: float
+    quantidade_comercial: float = Field(..., gt=0, allow_inf_nan=False)
+    fator_conversao: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    valor_unitario: float = Field(..., ge=0, allow_inf_nan=False)
+    valor_total: float = Field(..., ge=0, allow_inf_nan=False)
     atualizar_custo: Optional[bool] = True
     atualizar_vinculo: Optional[bool] = True
 
@@ -97,7 +97,7 @@ class NfeImportarRequest(BaseModel):
     numero_nota: str
     serie: Optional[str] = "1"
     data_emissao: Optional[str] = None
-    valor_total: float
+    valor_total: float = Field(..., ge=0, allow_inf_nan=False)
     fornecedor_cnpj: str
     fornecedor_nome: str
     fornecedor_uf: Optional[str] = None

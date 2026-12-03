@@ -1,6 +1,9 @@
+import math
 import os
-from fastapi import FastAPI, Depends
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, Depends, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -62,6 +65,25 @@ app = FastAPI(
 # Rate Limiter State & Exception Handler (Sprint Security 1)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+
+
+def _sanitize_non_finite_json(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, list):
+        return [_sanitize_non_finite_json(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_non_finite_json(v) for k, v in value.items()}
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    sanitized_errors = _sanitize_non_finite_json(list(exc.errors()))
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(sanitized_errors)},
+    )
 
 # CORS Middleware (Sprint Security 1 - Hardened: sem wildcard '*', apenas origens autorizadas)
 app.add_middleware(
