@@ -110,6 +110,12 @@ class CompraManualCreate(BaseModel):
     anexo_url: Optional[str] = Field(default=None, description="URL do comprovante anexado")
     anexo_nome: Optional[str] = Field(default=None, description="Nome original do arquivo anexado")
     anexo_tipo: Optional[str] = Field(default=None, description="Extensão/tipo do anexo (PDF, JPG, PNG, WEBP)")
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        min_length=8,
+        max_length=128,
+        description="Chave única de idempotência para prevenir duplicidade na confirmação"
+    )
     itens: List[ItemCompraManualCreate] = Field(..., min_length=1, description="Lista de itens comprados")
 
 

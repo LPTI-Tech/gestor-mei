@@ -435,6 +435,34 @@ class StorageService:
 
         return None
 
+    def delete_comprovante(self, filename: str, empresa_id: Optional[int] = None) -> bool:
+        """
+        Remove comprovante órfão do armazenamento (R2 e Local).
+        """
+        safe_filename = os.path.basename(filename)
+        candidate_paths = []
+        if empresa_id:
+            candidate_paths.append(f"empresas/{empresa_id}/comprovantes/{safe_filename}")
+        candidate_paths.append(f"comprovantes/{safe_filename}")
+
+        deleted = False
+        if self.r2_provider:
+            for p in candidate_paths:
+                try:
+                    if self.r2_provider.delete_file(p):
+                        deleted = True
+                except Exception as e:
+                    logger.warning(f"[STORAGE SERVICE] Erro ao remover comprovante no R2 '{p}': {e}")
+
+        for p in candidate_paths:
+            try:
+                if self.local_provider.delete_file(p):
+                    deleted = True
+            except Exception as e:
+                logger.warning(f"[STORAGE SERVICE] Erro ao remover comprovante local '{p}': {e}")
+
+        return deleted
+
     # ==========================================================================
     # ARQUIVAMENTO DE XML NF-e (Conformidade Fiscal, Staging e Idempotência)
     # ==========================================================================

@@ -24,6 +24,7 @@ from app.migrate_suporte import run_migration as run_migration_suporte
 from app.migrate_pin_desconto import run_migration as run_migration_pin_desconto
 from app.migrate_sec01_password_change import run_migration as run_migration_sec01
 from app.migrate_nfe_reconciliation import run_migration as run_migration_nfe_reconciliation
+from app.migrate_compra_sec01 import run_migration as run_migration_compra_sec01
 from app.services.storage_service import storage_service
 
 # Import routers
@@ -104,6 +105,7 @@ def on_startup():
 
     Base.metadata.create_all(bind=engine)
     run_migration_nfe_reconciliation()
+    run_migration_compra_sec01()
     run_migration_sec01()
     run_migration_sprint4()
     run_migration_sprint5()
