@@ -5,7 +5,23 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from fastapi import HTTPException, status
 from jose import jwt, JWTError
-from app.config import settings
+from app.config import settings, INSECURE_SECRET_KEYS
+
+
+def _ensure_valid_jwt_secret() -> str:
+    """Guard defensivo antes de jwt.encode/jwt.decode: bloqueia chave vazia, curta ou insegura."""
+    secret = (settings.SECRET_KEY or "").strip()
+    if not secret:
+        raise RuntimeError("SECRET_KEY ausente ou vazia para operação JWT.")
+    if (
+        secret in INSECURE_SECRET_KEYS
+        or "super-secret" in secret.lower()
+        or "change-me" in secret.lower()
+    ):
+        raise RuntimeError("SECRET_KEY insegura ou padrão público proibido para operação JWT.")
+    if len(secret) < 32:
+        raise RuntimeError("SECRET_KEY inferior ao mínimo de 32 caracteres para operação JWT.")
+    return secret
 
 def hash_password(password: str) -> str:
     # Truncate password to 72 bytes if necessary for bcrypt safety
@@ -107,17 +123,19 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
     to_encode.setdefault("jti", uuid.uuid4().hex)
     to_encode["exp"] = expire
 
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    secret = _ensure_valid_jwt_secret()
+    encoded_jwt = jwt.encode(to_encode, secret, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
 def decode_token(token: str) -> Optional[Dict[str, Any]]:
     """
     Decodifica e valida assinatura e expiração do JWT.
     """
+    secret = _ensure_valid_jwt_secret()
     try:
         payload = jwt.decode(
             token,
-            settings.SECRET_KEY,
+            secret,
             algorithms=[settings.ALGORITHM],
             options={"verify_aud": False}
         )

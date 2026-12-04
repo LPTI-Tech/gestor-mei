@@ -3,6 +3,8 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Union
 
+os.environ.setdefault("ENVIRONMENT", "test")
+
 import pytest
 from sqlalchemy.engine.url import URL, make_url
 

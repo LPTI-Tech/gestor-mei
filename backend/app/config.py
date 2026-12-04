@@ -1,8 +1,10 @@
 import os
 import json
 import logging
+import secrets
 from typing import List, Optional
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 # Carrega variáveis de ambiente do arquivo .env no diretório backend
@@ -13,9 +15,16 @@ if os.path.isfile(_env_path):
 
 logger = logging.getLogger("gestor_mei.security.config")
 
-DEFAULT_DEV_SECRET_KEY = "gestor-mei-super-secret-key-change-in-production-2026"
+LOCAL_EXPLICIT_ENVIRONMENTS = {"development", "dev", "local", "test"}
+DOCS_ENABLED_ENVIRONMENTS = {"development", "dev", "local"}
+HOMOLOG_ENVIRONMENTS = {"staging", "homolog", "beta", "preview"}
+PRODUCTION_ENVIRONMENTS = {"production", "prod"}
+ALLOWED_ENVIRONMENTS = (
+    LOCAL_EXPLICIT_ENVIRONMENTS | HOMOLOG_ENVIRONMENTS | PRODUCTION_ENVIRONMENTS
+)
+
 INSECURE_SECRET_KEYS = {
-    DEFAULT_DEV_SECRET_KEY,
+    "gestor-mei-super-secret-key-change-in-production-2026",
     "gestor-mei-local-dev-secret-key-2026-safe-environment-key",
     "change-me",
     "secret",
@@ -95,28 +104,44 @@ class Settings(BaseSettings):
     MICROSOFT_TENANT_ID: str = os.getenv("MICROSOFT_TENANT_ID", "common")
 
     @property
+    def is_local_environment(self) -> bool:
+        return self.ENVIRONMENT in LOCAL_EXPLICIT_ENVIRONMENTS
+
+    @property
     def is_development(self) -> bool:
-        return self.ENVIRONMENT in ("development", "dev", "local")
+        return self.ENVIRONMENT in DOCS_ENABLED_ENVIRONMENTS
+
+    @property
+    def is_homolog(self) -> bool:
+        return self.ENVIRONMENT in HOMOLOG_ENVIRONMENTS
 
     @property
     def is_production(self) -> bool:
-        return self.ENVIRONMENT in ("production", "prod")
+        return self.ENVIRONMENT in PRODUCTION_ENVIRONMENTS
+
+    @property
+    def is_known_environment(self) -> bool:
+        return self.ENVIRONMENT in ALLOWED_ENVIRONMENTS
 
     @property
     def should_seed(self) -> bool:
-        if self.is_production:
+        if not self.is_development:
             return False
-        return self.is_development and self.SEED_DATABASE
+        return self.SEED_DATABASE
 
     @property
     def should_enable_docs(self) -> bool:
-        return self.is_development or self.ENABLE_DOCS
+        if self.is_development:
+            return True
+        if self.is_production or self.is_homolog:
+            return self.ENABLE_DOCS
+        return False
 
     # Database URL
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./gestor_mei.db")
 
-    # Security: SECRET_KEY & Tokens (Sprint Security 1 - Fase 2)
-    SECRET_KEY: str = os.getenv("SECRET_KEY", DEFAULT_DEV_SECRET_KEY).strip()
+    # Security: SECRET_KEY & Tokens (SEC-SECRET-02: sem fallback estático)
+    SECRET_KEY: str = Field(default="")
     ALGORITHM: str = "HS256"
     JWT_ISSUER: str = "gestor-mei-api"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 720
@@ -173,25 +198,39 @@ class Settings(BaseSettings):
 
     def __init__(self, **values):
         super().__init__(**values)
-        # Normalização de ENV / ENVIRONMENT
-        env_alias = (self.ENV or "").lower().strip()
-        if env_alias in ("production", "prod") or self.ENVIRONMENT in ("production", "prod"):
-            self.ENVIRONMENT = "production"
-        elif not self.ENVIRONMENT:
-            self.ENVIRONMENT = env_alias or "development"
+        # Normalização explícita de ENV / ENVIRONMENT (fail-closed: ausente/desconhecido nunca vira development)
+        if "ENVIRONMENT" in values:
+            env_raw = values["ENVIRONMENT"] or ""
+        elif "ENV" in values and values["ENV"]:
+            env_raw = values["ENV"] or ""
+        else:
+            env_raw = os.getenv("ENVIRONMENT") or os.getenv("ENV") or ""
 
-        # Expiração de token: 120min (2h) em produção, 720min (12h) em desenvolvimento
+        env_norm = str(env_raw).lower().strip()
+        if env_norm in ("production", "prod"):
+            self.ENVIRONMENT = "production"
+        else:
+            self.ENVIRONMENT = env_norm
+
+        # Resolução de SECRET_KEY sem fallback estático versionado
+        if "SECRET_KEY" in values:
+            self.SECRET_KEY = str(values["SECRET_KEY"] or "").strip()
+        else:
+            self.SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+
+        if self.is_local_environment and not self.SECRET_KEY:
+            self.SECRET_KEY = secrets.token_urlsafe(48)
+            logger.info("[SECURITY] Chave JWT efêmera gerada em memória para ambiente local explícito.")
+
+        # Expiração de token: 720min (12h) apenas em ambientes locais explícitos; 120min (2h) nos demais
         if "ACCESS_TOKEN_EXPIRE_MINUTES" in values:
             self.ACCESS_TOKEN_EXPIRE_MINUTES = values["ACCESS_TOKEN_EXPIRE_MINUTES"]
-        elif self.is_production:
-            # Em produção, usa 120 (2h) por padrão, a menos que especificado via env de produção
-            raw_token_expire = os.getenv("PROD_ACCESS_TOKEN_EXPIRE_MINUTES") or (
-                os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES") if not os.getenv("ENVIRONMENT", "").startswith("dev") else None
-            )
-            self.ACCESS_TOKEN_EXPIRE_MINUTES = int(raw_token_expire) if raw_token_expire and raw_token_expire.strip().isdigit() else 120
-        else:
+        elif self.is_local_environment:
             raw_token_expire = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES")
             self.ACCESS_TOKEN_EXPIRE_MINUTES = int(raw_token_expire) if raw_token_expire and raw_token_expire.strip().isdigit() else 720
+        else:
+            raw_token_expire = os.getenv("PROD_ACCESS_TOKEN_EXPIRE_MINUTES") or os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES")
+            self.ACCESS_TOKEN_EXPIRE_MINUTES = int(raw_token_expire) if raw_token_expire and raw_token_expire.strip().isdigit() else 120
 
         raw_cors = os.getenv("CORS_ORIGINS")
         if not self.CORS_ORIGINS:
@@ -199,25 +238,37 @@ class Settings(BaseSettings):
         else:
             self.CORS_ORIGINS = _parse_cors_origins(",".join(self.CORS_ORIGINS), self.is_development)
 
-    def validate_production_security(self):
+    def validate_runtime_security(self):
         """
-        Validação estrita de segurança para ambientes de PRODUÇÃO.
-        Interrompe o startup caso SECRET_KEY ou CORS violem requisitos mínimos.
+        Validação estrita fail-closed de segurança para inicialização da aplicação.
+        Bloqueia ENVIRONMENT ausente/desconhecido e exige SECRET_KEY válida e não-padrão.
         """
-        if self.is_production:
-            # 1. Validação de SECRET_KEY
-            if not self.SECRET_KEY:
-                self._raise_security_error("A variável de ambiente 'SECRET_KEY' está ausente ou vazia.")
-            if self.SECRET_KEY in INSECURE_SECRET_KEYS or "super-secret" in self.SECRET_KEY.lower() or "change-me" in self.SECRET_KEY.lower():
-                self._raise_security_error("A 'SECRET_KEY' está utilizando o valor padrão público de desenvolvimento.")
-            if len(self.SECRET_KEY) < 32:
-                self._raise_security_error(
-                    f"A 'SECRET_KEY' possui apenas {len(self.SECRET_KEY)} caracteres. O mínimo obrigatório é 32 caracteres criptográficos."
-                )
+        if not self.is_known_environment:
+            env_label = self.ENVIRONMENT if self.ENVIRONMENT else "ausente"
+            self._raise_security_error(
+                f"A variável 'ENVIRONMENT' está {env_label} ou é desconhecida. "
+                "Defina um ambiente explícito autorizado (development, dev, local, test, staging, homolog, beta, preview, production)."
+            )
 
-            # 2. Validação de CORS
-            if "*" in self.CORS_ORIGINS:
-                self._raise_security_error("A origem '*' é terminantemente proibida em ambiente de produção.")
+        if not self.SECRET_KEY:
+            self._raise_security_error("A variável de ambiente 'SECRET_KEY' está ausente ou vazia.")
+        if (
+            self.SECRET_KEY in INSECURE_SECRET_KEYS
+            or "super-secret" in self.SECRET_KEY.lower()
+            or "change-me" in self.SECRET_KEY.lower()
+        ):
+            self._raise_security_error("A 'SECRET_KEY' está utilizando um valor padrão público ou padrão inseguro proibido.")
+        if len(self.SECRET_KEY) < 32:
+            self._raise_security_error(
+                f"A 'SECRET_KEY' possui apenas {len(self.SECRET_KEY)} caracteres. O mínimo obrigatório é 32 caracteres criptográficos."
+            )
+
+        if self.is_production and "*" in self.CORS_ORIGINS:
+            self._raise_security_error("A origem '*' é terminantemente proibida em ambiente de produção.")
+
+    def validate_production_security(self):
+        """Alias retrocompatível para validação estrita de segurança na inicialização."""
+        self.validate_runtime_security()
 
     def _raise_security_error(self, motivo: str):
         banner = (
