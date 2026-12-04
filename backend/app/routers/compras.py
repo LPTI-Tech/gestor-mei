@@ -2,13 +2,20 @@ import os
 import re
 import time
 import uuid
-from typing import List, Optional
-from datetime import datetime
+import json
+import hmac
+import hashlib
+import logging
+import math
+from decimal import Decimal, ROUND_HALF_UP
+from typing import List, Optional, Tuple
+from datetime import datetime, timedelta
 from collections import defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, UploadFile, File, Request, status
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import desc, func
 
 from app.database import get_db
@@ -17,11 +24,23 @@ from app.models.empresa_consultor import EmpresaConsultor
 from app.models.user import User, UserRole
 from app.models.produto import Produto
 from app.models.fornecedor import Fornecedor
-from app.models.nfe import NfeImportada, ItemNfeImportada
+from app.models.nfe import (
+    NfeImportada,
+    ItemNfeImportada,
+    CompraManualIdempotencia,
+    CompraComprovanteUpload,
+)
 from app.models.estoque import MovimentacaoEstoque
-from app.dependencies import get_current_user, get_current_empresa, require_consultor_or_admin, require_active_password
+from app.dependencies import (
+    get_current_user,
+    get_current_empresa,
+    require_consultor_or_admin,
+    require_active_password,
+    require_non_operator,
+)
 from app.rate_limiter import limiter
 from app.services.storage_service import storage_service
+from app.services.image_service import sanitize_comprovante_image
 from app.utils.security_upload import (
     MAX_COMPROVANTE_SIZE_BYTES,
     read_file_sync_with_size_limit,
@@ -42,6 +61,11 @@ from app.schemas.compras import (
     UploadComprovanteResponse,
 )
 
+logger = logging.getLogger("gestor_mei.compras")
+
+COMPROVANTE_ORPHAN_TTL_HOURS = 24
+IDEMPOTENCIA_TTL_HOURS = 24
+
 router = APIRouter(prefix="/compras", tags=["Módulo de Compras (NF-e e Manual)"])
 
 
@@ -49,6 +73,165 @@ def _clean_digits(val: Optional[str]) -> str:
     if not val:
         return ""
     return re.sub(r"\D", "", val)
+
+
+def _to_finite_decimal(value: Optional[float], field_name: str, *, allow_zero: bool) -> Decimal:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Campo '{field_name}' inválido."
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Campo '{field_name}' deve ser um número finito."
+        )
+    if allow_zero and fval < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Campo '{field_name}' não pode ser negativo."
+        )
+    if not allow_zero and fval <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Campo '{field_name}' deve ser maior que zero."
+        )
+    return Decimal(str(fval))
+
+
+def _compute_compra_manual_sha256(empresa_id: int, dados: CompraManualCreate) -> str:
+    canonical = {
+        "empresa_id": empresa_id,
+        "fornecedor_nome": (dados.fornecedor_nome or "").strip(),
+        "fornecedor_cnpj_cpf": _clean_digits(dados.fornecedor_cnpj_cpf),
+        "fornecedor_telefone": (dados.fornecedor_telefone or "").strip(),
+        "fornecedor_uf": (dados.fornecedor_uf or "").strip().upper(),
+        "fornecedor_cidade": (dados.fornecedor_cidade or "").strip(),
+        "numero_documento": (dados.numero_documento or "").strip(),
+        "serie": (dados.serie or "MAN").strip(),
+        "data_emissao": (dados.data_emissao or "").strip(),
+        "forma_pagamento": (dados.forma_pagamento or "OUTRO").strip().upper(),
+        "observacao": (dados.observacao or "").strip(),
+        "anexo_url": (dados.anexo_url or "").strip(),
+        "anexo_nome": (dados.anexo_nome or "").strip(),
+        "anexo_tipo": (dados.anexo_tipo or "").strip().upper(),
+        "itens": [
+            {
+                "produto_id": int(it.produto_id),
+                "quantidade": str(Decimal(str(float(it.quantidade))).normalize()),
+                "unidade": (it.unidade or "UN").strip().upper(),
+                "fator_conversao": str(Decimal(str(float(it.fator_conversao))).normalize()),
+                "valor_unitario": str(Decimal(str(float(it.valor_unitario))).normalize()),
+                "valor_total": str(Decimal(str(float(it.valor_total))).normalize()),
+                "atualizar_custo": bool(it.atualizar_custo),
+            }
+            for it in dados.itens
+        ],
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _validate_anexo_url_for_empresa(anexo_url: Optional[str], empresa_id: int) -> Optional[str]:
+    """
+    Valida que anexo_url pertence à empresa autenticada e não contém travessia de diretório
+    nem referências externas. Retorna o safe_filename quando aplicável.
+    """
+    if not anexo_url:
+        return None
+
+    clean_url = anexo_url.strip()
+    if not clean_url:
+        return None
+
+    if ".." in clean_url or "\\" in clean_url or "://" in clean_url or clean_url.startswith("//"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="URL de comprovante inválida."
+        )
+
+    api_prefix = "/api/compras/comprovantes/"
+    legacy_prefix = "/uploads/comprovantes/"
+
+    if clean_url.startswith(api_prefix):
+        fname = clean_url[len(api_prefix):]
+        if not fname or "/" in fname:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Nome de comprovante inválido."
+            )
+        if not fname.startswith(f"emp_{empresa_id}_"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Comprovante anexado pertence a outra empresa ou não é autorizado."
+            )
+        return fname
+
+    if clean_url.startswith(legacy_prefix):
+        fname = clean_url[len(legacy_prefix):]
+        if not fname or "/" in fname:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Nome de comprovante inválido."
+            )
+        if fname.startswith("emp_") and not fname.startswith(f"emp_{empresa_id}_"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Comprovante anexado pertence a outra empresa."
+            )
+        return fname
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Formato de URL de comprovante não suportado."
+    )
+
+
+def cleanup_expired_orphan_comprovantes(db: Session, grace_minutes: int = 60) -> int:
+    """
+    Remove comprovantes órfãos (status='PENDENTE' além de expires_at + grace_minutes)
+    que não tenham sido vinculados a nenhuma compra em NfeImportada.
+    Nunca remove arquivos referenciados por NfeImportada.anexo_url.
+    """
+    cutoff = datetime.utcnow() - timedelta(minutes=grace_minutes)
+    query = db.query(CompraComprovanteUpload).filter(
+        CompraComprovanteUpload.status == "PENDENTE",
+        CompraComprovanteUpload.expires_at < cutoff,
+    )
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        query = query.with_for_update(skip_locked=True)
+
+    candidatos = query.all()
+    if not candidatos:
+        return 0
+
+    limpos = 0
+    for up in candidatos:
+        vinculado = (
+            db.query(NfeImportada.id)
+            .filter(
+                NfeImportada.empresa_id == up.empresa_id,
+                NfeImportada.anexo_url.contains(up.safe_filename),
+            )
+            .first()
+        )
+        if vinculado:
+            up.status = "VINCULADO"
+            up.compra_id = vinculado[0]
+            up.linked_at = up.linked_at or datetime.utcnow()
+            continue
+
+        try:
+            storage_service.delete_comprovante(up.safe_filename, up.empresa_id)
+        except Exception as exc:
+            logger.warning(f"[COMPRA CLEANUP] Falha ao remover comprovante órfão '{up.safe_filename}': {exc}")
+        up.status = "EXPIRADO"
+        limpos += 1
+
+    db.commit()
+    return limpos
 
 
 # =======================================================
@@ -60,14 +243,23 @@ def _clean_digits(val: Optional[str]) -> str:
 def upload_comprovante_compra(
     request: Request,
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
     Realiza o upload seguro de comprovante de compra manual (recibo, cupom ou nota).
-    Valida assinatura binária (Magic Bytes), limita tamanho a 10MB via streaming e gera nome UUID.
-    Protegido com Rate Limiting de 20 envios por minuto.
+    - Exige perfil não-operador e senha ativa (require_non_operator).
+    - Valida assinatura binária (Magic Bytes), limita tamanho a 10MB via streaming.
+    - Remove metadados EXIF de imagens (JPG, PNG, WEBP) mantendo resolução adequada.
+    - Registra controle em compra_comprovante_uploads para rastreio e limpeza de órfãos.
     """
+    if current_user.role in (UserRole.OPERATOR, UserRole.OPERADOR):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operadores não possuem permissão para enviar comprovantes de compra."
+        )
+
     if not file or not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -83,8 +275,39 @@ def upload_comprovante_compra(
     # 3. Validação estrita por assinatura de Magic Bytes
     validate_magic_bytes_comprovante(content, ext)
 
-    # 4. Salva no storage (Cloudflare R2 com fallback transparente para disco local)
-    storage_service.save_comprovante(content, safe_name, empresa.id, content_type=file.content_type)
+    # 4. Sanitização server-side de imagens (remove EXIF/GPS mantendo resolução legível)
+    effective_content_type = file.content_type
+    if ext.lower() != ".pdf":
+        try:
+            content, effective_content_type = sanitize_comprovante_image(content, ext)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc)
+            )
+        validate_magic_bytes_comprovante(content, ext)
+    else:
+        effective_content_type = "application/pdf"
+
+    # 5. Salva no storage (Cloudflare R2 com fallback transparente para disco local)
+    storage_service.save_comprovante(content, safe_name, empresa.id, content_type=effective_content_type)
+
+    # 6. Registra upload pendente para rastreabilidade e futura limpeza de órfãos
+    if isinstance(db, Session):
+        now_utc = datetime.utcnow()
+        upload_rec = CompraComprovanteUpload(
+            empresa_id=empresa.id,
+            usuario_id=current_user.id,
+            safe_filename=safe_name,
+            original_filename=file.filename[:255],
+            content_type=effective_content_type,
+            file_sha256=hashlib.sha256(content).hexdigest(),
+            status="PENDENTE",
+            created_at=now_utc,
+            expires_at=now_utc + timedelta(hours=COMPROVANTE_ORPHAN_TTL_HOURS),
+        )
+        db.add(upload_rec)
+        db.commit()
 
     # URL relativa protegida via endpoint da API
     relative_url = f"/api/compras/comprovantes/{safe_name}"
@@ -224,20 +447,21 @@ def listar_sugestoes_fornecedores(
 @router.post("/manual", response_model=CompraManualResponse, status_code=status.HTTP_201_CREATED)
 def criar_compra_manual(
     dados: CompraManualCreate,
+    idempotency_key_header: Optional[str] = Header(None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_non_operator),
     empresa: Empresa = Depends(get_current_empresa),
 ):
     """
-    Efetiva o lançamento de uma Compra Manual:
-    1. Persiste ou reutiliza o fornecedor automaticamente.
-    2. Registra o cabeçalho de compra unificado em nfe_importadas (origem='MANUAL').
-    3. Dá entrada imediata de estoque nos produtos selecionados considerando fator de conversão.
-    4. Atualiza custo unitário do produto (se solicitado por item).
-    5. Registra movimentações de estoque rastreáveis (tipo='ENTRADA', motivo='Compra Manual').
+    Efetiva o lançamento de uma Compra Manual com hardening transacional (COMPRA-SEC-01):
+    1. Garante idempotência persistida em compra_manual_idempotencia (por empresa + chave + SHA-256).
+    2. Valida números finitos, anexo_url pertencente ao tenant e produtos ativos do tipo PRODUTO.
+    3. Trava produtos em ordem determinística (ORDER BY id ASC FOR UPDATE no PostgreSQL).
+    4. Calcula quantidades, custos e totais com Decimal (ROUND_HALF_UP) e atualiza estoque atomicamente.
+    5. Vincula upload de comprovante pendente (se existir) e efetiva em commit único.
     """
     # Operador não pode lançar compras
-    if current_user.role == UserRole.OPERATOR:
+    if current_user.role in (UserRole.OPERATOR, UserRole.OPERADOR):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Operadores não possuem permissão para realizar compras ou entrada de estoque."
@@ -249,166 +473,301 @@ def criar_compra_manual(
             detail="A compra deve possuir ao menos 1 item."
         )
 
-    # 1. Tratamento do Fornecedor (Reutiliza ou Cadastra automaticamente)
-    nome_forn = dados.fornecedor_nome.strip()
-    cnpj_cpf_limpo = _clean_digits(dados.fornecedor_cnpj_cpf) if dados.fornecedor_cnpj_cpf else ""
-
-    fornecedor_existente = None
-    if cnpj_cpf_limpo:
-        fornecedor_existente = (
-            db.query(Fornecedor)
-            .filter(
-                Fornecedor.empresa_id == empresa.id,
-                Fornecedor.cnpj_cpf == cnpj_cpf_limpo
-            )
-            .first()
+    header_val = idempotency_key_header if isinstance(idempotency_key_header, str) else None
+    effective_idemp_key = (dados.idempotency_key or header_val or "").strip() or None
+    if effective_idemp_key is not None and (len(effective_idemp_key) < 8 or len(effective_idemp_key) > 128):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chave de idempotência deve possuir entre 8 e 128 caracteres."
         )
 
-    if not fornecedor_existente:
-        fornecedor_existente = (
-            db.query(Fornecedor)
-            .filter(
-                Fornecedor.empresa_id == empresa.id,
-                func.lower(Fornecedor.nome) == nome_forn.lower()
-            )
-            .first()
-        )
+    anexo_safe_filename = _validate_anexo_url_for_empresa(dados.anexo_url, empresa.id)
 
-    if fornecedor_existente:
-        # Atualiza dados complementares se informados e estavam vazios
-        if cnpj_cpf_limpo and not fornecedor_existente.cnpj_cpf:
-            fornecedor_existente.cnpj_cpf = cnpj_cpf_limpo
-        if dados.fornecedor_telefone and not fornecedor_existente.telefone:
-            fornecedor_existente.telefone = dados.fornecedor_telefone
-        if dados.fornecedor_uf and not fornecedor_existente.uf:
-            fornecedor_existente.uf = dados.fornecedor_uf.upper()
-        if dados.fornecedor_cidade and not fornecedor_existente.cidade:
-            fornecedor_existente.cidade = dados.fornecedor_cidade
-    else:
-        # Cadastra novo fornecedor automaticamente
-        novo_fornecedor = Fornecedor(
+    # Pré-validação numérica com Decimal e finitude
+    itens_calculados: List[Tuple[object, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal]] = []
+    valor_total_compra_dec = Decimal("0.00")
+    for idx, item in enumerate(dados.itens, start=1):
+        qtd_dec = _to_finite_decimal(item.quantidade, f"itens[{idx}].quantidade", allow_zero=False)
+        fator_dec = _to_finite_decimal(item.fator_conversao, f"itens[{idx}].fator_conversao", allow_zero=False)
+        v_un_dec = _to_finite_decimal(item.valor_unitario, f"itens[{idx}].valor_unitario", allow_zero=True)
+        v_tot_dec = _to_finite_decimal(item.valor_total, f"itens[{idx}].valor_total", allow_zero=True)
+
+        qtd_entrada_dec = (qtd_dec * fator_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if qtd_entrada_dec <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Quantidade de entrada calculada para o item #{idx} deve ser maior que zero."
+            )
+        custo_unit_dec = (v_un_dec / fator_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        valor_total_compra_dec += v_tot_dec
+        itens_calculados.append((item, qtd_dec, fator_dec, qtd_entrada_dec, v_un_dec, custo_unit_dec, v_tot_dec))
+
+    valor_total_compra_dec = valor_total_compra_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    request_sha256 = _compute_compra_manual_sha256(empresa.id, dados)
+
+    bind = db.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    idemp_record: Optional[CompraManualIdempotencia] = None
+
+    try:
+        # 0. Controle de idempotência persistido dentro da mesma transação ativa (sem db.begin())
+        if effective_idemp_key:
+            idemp_query = db.query(CompraManualIdempotencia).filter(
+                CompraManualIdempotencia.empresa_id == empresa.id,
+                CompraManualIdempotencia.idempotency_key == effective_idemp_key,
+            )
+            if is_pg:
+                idemp_query = idemp_query.with_for_update()
+            existing_idemp = idemp_query.first()
+
+            if existing_idemp:
+                if existing_idemp.status == "CONCLUIDA":
+                    if hmac.compare_digest(existing_idemp.request_sha256, request_sha256) and existing_idemp.response_json:
+                        return CompraManualResponse(**json.loads(existing_idemp.response_json))
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Chave de idempotência já utilizada com dados divergentes."
+                    )
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Compra manual já está em processamento para esta chave de idempotência."
+                )
+
+            now_utc = datetime.utcnow()
+            idemp_record = CompraManualIdempotencia(
+                empresa_id=empresa.id,
+                idempotency_key=effective_idemp_key,
+                request_sha256=request_sha256,
+                status="PROCESSANDO",
+                created_at=now_utc,
+                expires_at=now_utc + timedelta(hours=IDEMPOTENCIA_TTL_HOURS),
+            )
+            db.add(idemp_record)
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Requisição duplicada em processamento ou já concluída para esta chave de idempotência."
+                )
+
+        # 1. Tratamento do Fornecedor (Reutiliza ou Cadastra automaticamente)
+        nome_forn = dados.fornecedor_nome.strip()
+        cnpj_cpf_limpo = _clean_digits(dados.fornecedor_cnpj_cpf) if dados.fornecedor_cnpj_cpf else ""
+
+        fornecedor_existente = None
+        if cnpj_cpf_limpo:
+            fornecedor_existente = (
+                db.query(Fornecedor)
+                .filter(
+                    Fornecedor.empresa_id == empresa.id,
+                    Fornecedor.cnpj_cpf == cnpj_cpf_limpo
+                )
+                .first()
+            )
+
+        if not fornecedor_existente:
+            fornecedor_existente = (
+                db.query(Fornecedor)
+                .filter(
+                    Fornecedor.empresa_id == empresa.id,
+                    func.lower(Fornecedor.nome) == nome_forn.lower()
+                )
+                .first()
+            )
+
+        if fornecedor_existente:
+            if cnpj_cpf_limpo and not fornecedor_existente.cnpj_cpf:
+                fornecedor_existente.cnpj_cpf = cnpj_cpf_limpo
+            if dados.fornecedor_telefone and not fornecedor_existente.telefone:
+                fornecedor_existente.telefone = dados.fornecedor_telefone
+            if dados.fornecedor_uf and not fornecedor_existente.uf:
+                fornecedor_existente.uf = dados.fornecedor_uf.upper()
+            if dados.fornecedor_cidade and not fornecedor_existente.cidade:
+                fornecedor_existente.cidade = dados.fornecedor_cidade
+        else:
+            novo_fornecedor = Fornecedor(
+                empresa_id=empresa.id,
+                nome=nome_forn,
+                cnpj_cpf=cnpj_cpf_limpo if cnpj_cpf_limpo else None,
+                telefone=dados.fornecedor_telefone,
+                uf=dados.fornecedor_uf.upper() if dados.fornecedor_uf else None,
+                cidade=dados.fornecedor_cidade,
+                ativo=True,
+                created_at=datetime.utcnow()
+            )
+            db.add(novo_fornecedor)
+            db.flush()
+
+        # 2. Gera chave única e número do documento
+        timestamp_str = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+        random_suffix = uuid.uuid4().hex[:6].upper()
+        chave_acesso = f"MAN-{empresa.id}-{timestamp_str}-{random_suffix}"
+
+        numero_doc = (dados.numero_documento or "").strip()
+        if not numero_doc:
+            numero_doc = f"MAN-{int(time.time()) % 1000000:06d}"
+
+        data_emissao_str = dados.data_emissao or datetime.utcnow().strftime("%Y-%m-%d")
+
+        # 3. Cria registro unificado de compra
+        compra_db = NfeImportada(
             empresa_id=empresa.id,
-            nome=nome_forn,
-            cnpj_cpf=cnpj_cpf_limpo if cnpj_cpf_limpo else None,
-            telefone=dados.fornecedor_telefone,
-            uf=dados.fornecedor_uf.upper() if dados.fornecedor_uf else None,
-            cidade=dados.fornecedor_cidade,
-            ativo=True,
-            created_at=datetime.utcnow()
+            chave_acesso=chave_acesso,
+            numero_nota=numero_doc,
+            serie=dados.serie or "MAN",
+            data_emissao=data_emissao_str,
+            valor_total=float(valor_total_compra_dec),
+            fornecedor_cnpj=cnpj_cpf_limpo or "00000000000000",
+            fornecedor_nome=nome_forn,
+            fornecedor_uf=dados.fornecedor_uf.upper() if dados.fornecedor_uf else None,
+            total_itens=len(dados.itens),
+            usuario_id=current_user.id,
+            data_importacao=datetime.utcnow(),
+            observacao=dados.observacao,
+            origem="MANUAL",
+            forma_pagamento=dados.forma_pagamento or "OUTRO",
+            anexo_url=dados.anexo_url,
+            anexo_nome=dados.anexo_nome,
+            anexo_tipo=dados.anexo_tipo,
         )
-        db.add(novo_fornecedor)
+        db.add(compra_db)
         db.flush()
 
-    # 2. Gera chave única e número do documento
-    timestamp_str = datetime.utcnow().strftime("%Y%m%d%H%M%S")
-    random_suffix = uuid.uuid4().hex[:6].upper()
-    chave_acesso = f"MAN-{empresa.id}-{timestamp_str}-{random_suffix}"
-
-    numero_doc = (dados.numero_documento or "").strip()
-    if not numero_doc:
-        numero_doc = f"MAN-{int(time.time()) % 1000000:06d}"
-
-    data_emissao_str = dados.data_emissao or datetime.utcnow().strftime("%Y-%m-%d")
-
-    # Calcula valor total somando itens
-    valor_total_compra = sum(float(it.valor_total) for it in dados.itens)
-
-    # 3. Cria registro unificado de compra
-    compra_db = NfeImportada(
-        empresa_id=empresa.id,
-        chave_acesso=chave_acesso,
-        numero_nota=numero_doc,
-        serie=dados.serie or "MAN",
-        data_emissao=data_emissao_str,
-        valor_total=round(valor_total_compra, 2),
-        fornecedor_cnpj=cnpj_cpf_limpo or "00000000000000",
-        fornecedor_nome=nome_forn,
-        fornecedor_uf=dados.fornecedor_uf.upper() if dados.fornecedor_uf else None,
-        total_itens=len(dados.itens),
-        usuario_id=current_user.id,
-        data_importacao=datetime.utcnow(),
-        observacao=dados.observacao,
-        origem="MANUAL",
-        forma_pagamento=dados.forma_pagamento or "OUTRO",
-        anexo_url=dados.anexo_url,
-        anexo_nome=dados.anexo_nome,
-        anexo_tipo=dados.anexo_tipo,
-    )
-    db.add(compra_db)
-    db.flush()
-
-    # 4. Processa itens, entrada de estoque e atualização de custos
-    for item in dados.itens:
-        produto = (
+        # 4. Lock pessimista ordenado em Produto (PostgreSQL: ORDER BY id ASC FOR UPDATE)
+        produto_ids_ordenados = sorted({item.produto_id for item in dados.itens})
+        produtos_query = (
             db.query(Produto)
-            .filter(Produto.id == item.produto_id, Produto.empresa_id == empresa.id)
-            .first()
-        )
-        if not produto:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Produto ID {item.produto_id} não encontrado no catálogo da empresa."
+            .filter(
+                Produto.empresa_id == empresa.id,
+                Produto.id.in_(produto_ids_ordenados),
             )
-
-        fator = item.fator_conversao if (item.fator_conversao and item.fator_conversao > 0) else 1.0
-        qtd_entrada = round(item.quantidade * fator, 4)
-        custo_unit_calculado = round(item.valor_unitario / fator, 4) if fator > 0 else item.valor_unitario
-
-        # Cria item no histórico
-        item_db = ItemNfeImportada(
-            nfe_importada_id=compra_db.id,
-            produto_id=produto.id,
-            codigo_fornecedor=f"MAN-{produto.id}",
-            descricao_fornecedor=produto.nome,
-            unidade_comercial=item.unidade or "UN",
-            quantidade_comercial=item.quantidade,
-            fator_conversao=fator,
-            quantidade_entrada=qtd_entrada,
-            valor_unitario_nota=item.valor_unitario,
-            custo_unitario_calculado=custo_unit_calculado,
-            valor_total=item.valor_total,
+            .order_by(Produto.id.asc())
         )
-        db.add(item_db)
+        if is_pg:
+            produtos_query = produtos_query.with_for_update()
 
-        # Atualiza estoque
-        saldo_anterior = produto.quantidade_estoque or 0.0
-        novo_saldo = round(saldo_anterior + qtd_entrada, 4)
-        produto.quantidade_estoque = novo_saldo
+        produtos_map = {p.id: p for p in produtos_query.all()}
 
-        # Atualiza custo se solicitado
-        if item.atualizar_custo:
-            produto.custo_unitario = custo_unit_calculado
+        for item, qtd_dec, fator_dec, qtd_entrada_dec, v_un_dec, custo_unit_dec, v_tot_dec in itens_calculados:
+            produto = produtos_map.get(item.produto_id)
+            if not produto:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Produto ID {item.produto_id} não encontrado no catálogo da empresa."
+                )
+            if not produto.ativo:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Produto ID {produto.id} está inativo e não pode receber movimentação de estoque."
+                )
+            if (produto.tipo or "").strip().upper() != "PRODUTO":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Item ID {produto.id} é do tipo serviço e não permite movimentação de estoque."
+                )
 
-        # Movimentação rastreável de estoque
-        obs_mov = (
-            f"Compra Manual doc {numero_doc} | "
-            f"Fornecedor: {nome_forn} | "
-            f"Qtd: {item.quantidade} {item.unidade} (Fator {fator} -> +{qtd_entrada})"
+            fator = float(fator_dec)
+            qtd_comercial = float(qtd_dec)
+            qtd_entrada = float(qtd_entrada_dec)
+            custo_unit_calculado = float(custo_unit_dec)
+            v_unitario = float(v_un_dec)
+            v_total_item = float(v_tot_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+            item_db = ItemNfeImportada(
+                nfe_importada_id=compra_db.id,
+                produto_id=produto.id,
+                codigo_fornecedor=f"MAN-{produto.id}",
+                descricao_fornecedor=produto.nome,
+                unidade_comercial=item.unidade or "UN",
+                quantidade_comercial=qtd_comercial,
+                fator_conversao=fator,
+                quantidade_entrada=qtd_entrada,
+                valor_unitario_nota=v_unitario,
+                custo_unitario_calculado=custo_unit_calculado,
+                valor_total=v_total_item,
+            )
+            db.add(item_db)
+
+            # Atualização atômica de estoque no banco (evita lost update)
+            update_values = {
+                Produto.quantidade_estoque: func.coalesce(Produto.quantidade_estoque, 0.0) + qtd_entrada
+            }
+            if item.atualizar_custo:
+                update_values[Produto.custo_unitario] = custo_unit_calculado
+
+            db.query(Produto).filter(
+                Produto.id == produto.id,
+                Produto.empresa_id == empresa.id,
+            ).update(update_values, synchronize_session=False)
+            db.flush()
+            db.refresh(produto)
+
+            obs_mov = (
+                f"Compra Manual doc {numero_doc} | "
+                f"Fornecedor: {nome_forn} | "
+                f"Qtd: {qtd_comercial} {item.unidade} (Fator {fator} -> +{qtd_entrada})"
+            )
+            mov = MovimentacaoEstoque(
+                empresa_id=empresa.id,
+                produto_id=produto.id,
+                tipo="ENTRADA",
+                quantidade=qtd_entrada,
+                motivo="Compra Manual",
+                usuario_id=current_user.id,
+                data_movimentacao=datetime.utcnow(),
+                observacao=obs_mov,
+            )
+            db.add(mov)
+
+        # 5. Vincula registro de upload de comprovante, se existir
+        if anexo_safe_filename:
+            upload_rec = (
+                db.query(CompraComprovanteUpload)
+                .filter(
+                    CompraComprovanteUpload.empresa_id == empresa.id,
+                    CompraComprovanteUpload.safe_filename == anexo_safe_filename,
+                )
+                .first()
+            )
+            if upload_rec:
+                upload_rec.status = "VINCULADO"
+                upload_rec.compra_id = compra_db.id
+                upload_rec.linked_at = datetime.utcnow()
+
+        response_obj = CompraManualResponse(
+            sucesso=True,
+            mensagem=f"Compra Manual {numero_doc} registrada com sucesso! {len(dados.itens)} produto(s) deram entrada no estoque.",
+            compra_id=compra_db.id,
+            chave_acesso=chave_acesso,
+            numero_documento=numero_doc,
+            valor_total=compra_db.valor_total,
+            total_itens=compra_db.total_itens,
         )
-        mov = MovimentacaoEstoque(
-            empresa_id=empresa.id,
-            produto_id=produto.id,
-            tipo="ENTRADA",
-            quantidade=qtd_entrada,
-            motivo="Compra Manual",
-            usuario_id=current_user.id,
-            data_movimentacao=datetime.utcnow(),
-            observacao=obs_mov,
+
+        if idemp_record is not None:
+            idemp_record.status = "CONCLUIDA"
+            idemp_record.compra_id = compra_db.id
+            idemp_record.response_json = response_obj.model_dump_json()
+
+        db.commit()
+        return response_obj
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conflito de integridade ou concorrência ao registrar compra manual."
         )
-        db.add(mov)
-
-    db.commit()
-    db.refresh(compra_db)
-
-    return CompraManualResponse(
-        sucesso=True,
-        mensagem=f"Compra Manual {numero_doc} registrada com sucesso! {len(dados.itens)} produto(s) deram entrada no estoque.",
-        compra_id=compra_db.id,
-        chave_acesso=chave_acesso,
-        numero_documento=numero_doc,
-        valor_total=compra_db.valor_total,
-        total_itens=compra_db.total_itens,
-    )
+    except Exception:
+        db.rollback()
+        raise
 
 
 # =======================================================

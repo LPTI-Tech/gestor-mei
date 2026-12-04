@@ -11,7 +11,14 @@ from app.models.motoboy import Motoboy, EntregaMotoboy
 from app.models.ifood import LancamentoIFood
 from app.models.estoque import MovimentacaoEstoque, AuditoriaEstoque
 from app.models.das import DasMensal
-from app.models.nfe import ProdutoVinculoXML, NfeImportada, ItemNfeImportada
+from app.models.nfe import (
+    ProdutoVinculoXML,
+    NfeImportada,
+    ItemNfeImportada,
+    NfePreview,
+    CompraManualIdempotencia,
+    CompraComprovanteUpload,
+)
 from app.models.fornecedor import Fornecedor
 from app.models.password_reset import PasswordResetToken, AuditoriaRecuperacaoSenha
 from app.models.user_oauth import UserOAuthAccount
@@ -40,6 +47,9 @@ __all__ = [
     "ProdutoVinculoXML",
     "NfeImportada",
     "ItemNfeImportada",
+    "NfePreview",
+    "CompraManualIdempotencia",
+    "CompraComprovanteUpload",
     "Fornecedor",
     "PasswordResetToken",
     "AuditoriaRecuperacaoSenha",

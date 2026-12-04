@@ -112,3 +112,68 @@ def optimize_and_convert_to_webp(
     except Exception as e:
         logger.error(f"[IMAGE SERVICE] Falha ao converter imagem para WebP: {e}")
         raise ValueError(f"Não foi possível processar a imagem: {str(e)}")
+
+
+def sanitize_comprovante_image(
+    image_bytes: bytes,
+    ext: str,
+    max_size: Tuple[int, int] = (2400, 2400),
+    quality: int = 88,
+) -> Tuple[bytes, str]:
+    """
+    Sanitiza imagens de comprovantes de compra (JPG, PNG, WEBP):
+    1. Aplica orientação EXIF (ImageOps.exif_transpose) para manter cupons verticais legíveis.
+    2. Remove todos os metadados EXIF/GPS/XMP criando uma imagem limpa sem blocos auxiliares.
+    3. Preserva alta resolução até max_size=(2400, 2400) (evita redução destrutiva de 800x800).
+    Retorna (sanitized_bytes, content_type).
+    """
+    ext_norm = ext.lower()
+    format_map = {
+        ".jpg": ("JPEG", "image/jpeg"),
+        ".jpeg": ("JPEG", "image/jpeg"),
+        ".png": ("PNG", "image/png"),
+        ".webp": ("WEBP", "image/webp"),
+    }
+    if ext_norm not in format_map:
+        raise ValueError(f"Extensão de imagem não suportada para sanitização: {ext}")
+
+    pil_format, content_type = format_map[ext_norm]
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception as e:
+                logger.debug(f"[IMAGE SERVICE] EXIF transpose não aplicado no comprovante: {e}")
+
+            if pil_format in ("PNG", "WEBP") and (
+                img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            ):
+                clean_mode = "RGBA"
+            else:
+                clean_mode = "RGB"
+
+            converted = img.convert(clean_mode)
+            orig_w, orig_h = converted.size
+            max_w, max_h = max_size
+            if orig_w > max_w or orig_h > max_h:
+                converted.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+
+            # Copia apenas os pixels para um novo Image sem info/EXIF/ICC residuais
+            stripped = Image.new(clean_mode, converted.size)
+            stripped.putdata(list(converted.getdata()))
+
+            output_buffer = io.BytesIO()
+            save_kwargs = {"format": pil_format}
+            if pil_format == "JPEG":
+                save_kwargs.update({"quality": quality, "optimize": True})
+            elif pil_format == "PNG":
+                save_kwargs.update({"optimize": True})
+            elif pil_format == "WEBP":
+                save_kwargs.update({"quality": quality, "method": 6})
+
+            stripped.save(output_buffer, **save_kwargs)
+            return output_buffer.getvalue(), content_type
+    except Exception as e:
+        logger.error(f"[IMAGE SERVICE] Falha ao sanitizar imagem de comprovante: {e}")
+        raise ValueError(f"Imagem de comprovante inválida ou corrompida: {str(e)}")

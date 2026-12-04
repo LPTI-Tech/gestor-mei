@@ -105,3 +105,50 @@ class NfePreview(Base):
         Index("ix_nfe_previews_emp_status_exp", "empresa_id", "status", "expires_at"),
         Index("ix_nfe_previews_emp_chave", "empresa_id", "chave_acesso"),
     )
+
+
+class CompraManualIdempotencia(Base):
+    __tablename__ = "compra_manual_idempotencia"
+
+    id = Column(Integer, primary_key=True, index=True)
+    empresa_id = Column(Integer, ForeignKey("empresas.id"), nullable=False, index=True)
+    idempotency_key = Column(String(128), nullable=False)
+    request_sha256 = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="PROCESSANDO")  # PROCESSANDO, CONCLUIDA
+    compra_id = Column(Integer, ForeignKey("nfe_importadas.id"), nullable=True)
+    response_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+
+    empresa = relationship("Empresa")
+    compra = relationship("NfeImportada")
+
+    __table_args__ = (
+        UniqueConstraint("empresa_id", "idempotency_key", name="uq_compra_manual_emp_idemp_key"),
+        Index("ix_compra_idemp_exp", "expires_at"),
+    )
+
+
+class CompraComprovanteUpload(Base):
+    __tablename__ = "compra_comprovante_uploads"
+
+    id = Column(Integer, primary_key=True, index=True)
+    empresa_id = Column(Integer, ForeignKey("empresas.id"), nullable=False, index=True)
+    usuario_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    safe_filename = Column(String(255), nullable=False, unique=True, index=True)
+    original_filename = Column(String(255), nullable=True)
+    content_type = Column(String(100), nullable=True)
+    file_sha256 = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="PENDENTE")  # PENDENTE, VINCULADO, EXPIRADO
+    compra_id = Column(Integer, ForeignKey("nfe_importadas.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    linked_at = Column(DateTime, nullable=True)
+
+    empresa = relationship("Empresa")
+    usuario = relationship("User")
+    compra = relationship("NfeImportada")
+
+    __table_args__ = (
+        Index("ix_compra_comp_emp_status_exp", "empresa_id", "status", "expires_at"),
+    )

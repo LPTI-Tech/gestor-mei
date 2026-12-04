@@ -98,6 +98,8 @@ def run_setup_database_for_tests() -> None:
     assert_isolated_test_database()
     Base.metadata.create_all(bind=engine)
     run_migration_nfe_reconciliation()
+    from app.migrate_compra_sec01 import run_migration as run_migration_compra_sec01
+    run_migration_compra_sec01()
     run_migration_sprint4()
     run_migration_sprint5()
     run_migration_sprint6()
