@@ -1,8 +1,12 @@
-Write-Host "=============================================" -ForegroundColor Cyan
+﻿Write-Host "=============================================" -ForegroundColor Cyan
 Write-Host "  GESTOR MEI - Iniciando Servidor Backend     " -ForegroundColor Cyan
 Write-Host "=============================================" -ForegroundColor Cyan
 
 Set-Location "$PSScriptRoot\backend"
+
+if (-not $env:ENVIRONMENT) {
+    $env:ENVIRONMENT = "development"
+}
 
 $venvPython = "$PSScriptRoot\backend\.venv\Scripts\python.exe"
 

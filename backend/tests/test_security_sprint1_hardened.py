@@ -5,7 +5,9 @@ from starlette.requests import Request
 from slowapi.errors import RateLimitExceeded
 from slowapi.wrappers import Limit
 from limits import parse
-from app.config import Settings, _parse_cors_origins, OFFICIAL_PROD_ORIGINS, DEFAULT_DEV_SECRET_KEY
+from app.config import Settings, _parse_cors_origins, OFFICIAL_PROD_ORIGINS, INSECURE_SECRET_KEYS
+
+LEGACY_DEFAULT_KEY = "gestor-mei-super-secret-key-change-in-production-2026"
 from app.rate_limiter import limiter, rate_limit_exceeded_handler
 from app.routers.auth import login, solicitar_recuperacao_senha
 from app.schemas.auth import LoginRequest, EsqueciSenhaRequest
@@ -15,14 +17,20 @@ from app.schemas.auth import LoginRequest, EsqueciSenhaRequest
 # 1. TESTES DE GERENCIAMENTO DA SECRET_KEY
 # ==============================================================================
 
-def test_secret_key_development_allows_default():
-    settings = Settings(
+def test_secret_key_development_generates_ephemeral_and_blocks_legacy_default():
+    # Sem SECRET_KEY em development explícito: gera chave efêmera >= 32 chars
+    s_ephemeral = Settings(ENVIRONMENT="development")
+    s_ephemeral.validate_production_security()
+    assert len(s_ephemeral.SECRET_KEY) >= 32
+    assert s_ephemeral.SECRET_KEY not in INSECURE_SECRET_KEYS
+
+    # Mesmo em development, a antiga chave padrão pública é rejeitada
+    s_legacy = Settings(
         ENVIRONMENT="development",
-        SECRET_KEY=DEFAULT_DEV_SECRET_KEY
+        SECRET_KEY=LEGACY_DEFAULT_KEY
     )
-    # Não deve levantar exceção em development
-    settings.validate_production_security()
-    assert settings.SECRET_KEY == DEFAULT_DEV_SECRET_KEY
+    with pytest.raises(RuntimeError, match="padrão público"):
+        s_legacy.validate_production_security()
 
 
 def test_secret_key_production_blocks_missing():
@@ -37,7 +45,7 @@ def test_secret_key_production_blocks_missing():
 def test_secret_key_production_blocks_default_insecure():
     settings = Settings(
         ENVIRONMENT="production",
-        SECRET_KEY=DEFAULT_DEV_SECRET_KEY
+        SECRET_KEY=LEGACY_DEFAULT_KEY
     )
     with pytest.raises(RuntimeError, match="valor padrão público"):
         settings.validate_production_security()

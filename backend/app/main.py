@@ -8,6 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from app.config import settings
+
+# Validação antecipada fail-closed antes de registrar rotas ou aceitar requisições
+settings.validate_runtime_security()
 from app.database import Base, engine, get_db
 from app.seed import seed_database
 from app.migrate_sprint4 import run_migration as run_migration_sprint4
