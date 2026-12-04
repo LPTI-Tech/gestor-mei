@@ -26,7 +26,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/__tests__/flow.test.ts src/__tests__/base01.test.ts src/features/nfe/__tests__/contracts.test.ts src/features/nfe/__tests__/preview.test.ts src/features/nfe/__tests__/types.test.ts src/features/nfe/scanner/__tests__/nfcQrParser.test.ts src/features/nfe/scanner/__tests__/xmlKeyExtractor.test.ts src/features/nfe/scanner/__tests__/stateMachine.test.ts src/features/nfe/scanner/__tests__/nfcScannerFlow.test.ts"
+    "test": "node --experimental-strip-types --test src/__tests__/flow.test.ts src/__tests__/base01.test.ts src/features/nfe/__tests__/contracts.test.ts src/features/nfe/__tests__/preview.test.ts src/features/nfe/__tests__/types.test.ts src/features/nfe/scanner/__tests__/nfcQrParser.test.ts src/features/nfe/scanner/__tests__/xmlKeyExtractor.test.ts src/features/nfe/scanner/__tests__/stateMachine.test.ts src/features/nfe/scanner/__tests__/nfcScannerFlow.test.ts src/features/compras/__tests__/compraManual.test.ts"
   },
   "private": true
 }

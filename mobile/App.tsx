@@ -11,6 +11,7 @@ import { DashboardScreen } from './src/screens/DashboardScreen';
 import { PerfilScreen } from './src/screens/PerfilScreen';
 import { NfePreviewScreen } from './src/features/nfe/screens/NfePreviewScreen';
 import { NfcScannerScreen } from './src/features/nfe/screens/NfcScannerScreen';
+import { CompraManualScreen } from './src/features/compras/screens/CompraManualScreen';
 import { resolveGuardScreen } from './src/services/navigationPolicy';
 
 const RootNavigator: React.FC = () => {
@@ -35,6 +36,8 @@ const RootNavigator: React.FC = () => {
       return <NfePreviewScreen key={`nfe-preview-${tenantKey}`} />;
     case 'NFC_SCANNER':
       return <NfcScannerScreen key={`nfc-scanner-${tenantKey}`} />;
+    case 'COMPRA_MANUAL':
+      return <CompraManualScreen key={`compra-manual-${tenantKey}`} />;
     case 'DASHBOARD':
     default:
       return <DashboardScreen key={`dashboard-${tenantKey}`} />;
