@@ -130,4 +130,5 @@ export type AppScreen =
   | 'DASHBOARD'
   | 'PERFIL'
   | 'NFE_PREVIEW'
-  | 'NFC_SCANNER';
+  | 'NFC_SCANNER'
+  | 'COMPRA_MANUAL';

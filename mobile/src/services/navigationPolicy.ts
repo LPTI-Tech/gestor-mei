@@ -18,7 +18,11 @@ export type LegalStatusCheckResult =
   | { ok: false; errorMessage: string };
 
 // Conjunto de telas fiscais restritas no cliente mobile (bloqueadas para OPERATOR/OPERADOR).
-export const FISCAL_SCREENS: ReadonlySet<string> = new Set<string>(['NFE_PREVIEW', 'NFC_SCANNER']);
+export const FISCAL_SCREENS: ReadonlySet<string> = new Set<string>([
+  'NFE_PREVIEW',
+  'NFC_SCANNER',
+  'COMPRA_MANUAL',
+]);
 
 export function isMultiEmpresaRole(role?: UserRole | string | null): boolean {
   return role === 'MASTER' || role === 'CONSULTOR';

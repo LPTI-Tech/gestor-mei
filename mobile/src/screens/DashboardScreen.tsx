@@ -232,6 +232,17 @@ export const DashboardScreen: React.FC = () => {
                     Leitura prévia de XML sem importação para o sistema
                   </Text>
                 </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.nfcScannerButton}
+                  onPress={() => navegarPara('COMPRA_MANUAL')}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.nfcScannerButtonTitle}>Registrar Compra Manual</Text>
+                  <Text style={styles.nfcScannerButtonSub}>
+                    Anexar comprovante, relacionar produtos e atualizar estoque
+                  </Text>
+                </TouchableOpacity>
               </>
             )}
 
